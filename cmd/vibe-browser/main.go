@@ -153,6 +153,8 @@ func run(ctx context.Context, argv []string) int {
 	var compact bool
 	var width, height int
 	var scrollX, scrollY float64
+	var x, y, endX, endY float64
+	var steps int
 
 	switch command {
 	case "fill", "select":
@@ -176,6 +178,15 @@ func run(ctx context.Context, argv []string) int {
 	case "scroll":
 		fs.Float64Var(&scrollX, "x", 0, "Horizontal scroll amount")
 		fs.Float64Var(&scrollY, "y", 100, "Vertical scroll amount")
+	case "click-at", "dblclick-at", "move":
+		fs.Float64Var(&x, "x", 0, "Viewport X coordinate")
+		fs.Float64Var(&y, "y", 0, "Viewport Y coordinate")
+	case "drag":
+		fs.Float64Var(&x, "start-x", 0, "Drag start X coordinate")
+		fs.Float64Var(&y, "start-y", 0, "Drag start Y coordinate")
+		fs.Float64Var(&endX, "end-x", 0, "Drag end X coordinate")
+		fs.Float64Var(&endY, "end-y", 0, "Drag end Y coordinate")
+		fs.IntVar(&steps, "steps", 1, "Number of interpolated drag moves")
 	}
 
 	parseArgs := normalizeFlagArgs(fs, args)
@@ -206,6 +217,10 @@ func run(ctx context.Context, argv []string) int {
 		err = cmdClick(ctx, cdpURL, session, headless, execPath, args)
 	case "dblclick":
 		err = cmdDoubleClick(ctx, cdpURL, session, headless, execPath, args)
+	case "click-at":
+		err = cmdClickAt(ctx, cdpURL, session, headless, execPath, x, y)
+	case "dblclick-at":
+		err = cmdDoubleClickAt(ctx, cdpURL, session, headless, execPath, x, y)
 	case "fill":
 		err = cmdFill(ctx, cdpURL, session, headless, execPath, args, value)
 	case "type":
@@ -214,6 +229,10 @@ func run(ctx context.Context, argv []string) int {
 		err = cmdPress(ctx, cdpURL, session, headless, execPath, args)
 	case "hover":
 		err = cmdHover(ctx, cdpURL, session, headless, execPath, args)
+	case "move":
+		err = cmdMove(ctx, cdpURL, session, headless, execPath, x, y)
+	case "drag":
+		err = cmdDrag(ctx, cdpURL, session, headless, execPath, x, y, endX, endY, steps)
 	case "scroll":
 		err = cmdScroll(ctx, cdpURL, session, headless, execPath, scrollX, scrollY)
 	case "focus":
@@ -283,10 +302,14 @@ Commands:
   reload                  Reload the page
   click <selector>        Click an element
   dblclick <selector>     Double-click an element
+  click-at --x --y        Click viewport coordinates
+  dblclick-at --x --y     Double-click viewport coordinates
   fill <selector>         Fill an input (--value required)
   type <selector> <text>  Type text into an element
   press <key>             Press a keyboard key
   hover <selector>        Hover over an element
+  move --x --y            Move mouse to viewport coordinates
+  drag                    Drag coordinates (--start-x, --start-y, --end-x, --end-y)
   scroll                  Scroll the page (--x, --y)
   focus <selector>        Focus an element
   check <selector>        Check a checkbox
@@ -507,6 +530,24 @@ func cmdDoubleClick(ctx context.Context, cdpURL, session string, headless bool, 
 	return b.DoubleClick(ctx, args[0])
 }
 
+func cmdClickAt(ctx context.Context, cdpURL, session string, headless bool, execPath string, x, y float64) error {
+	b, err := connectBrowser(ctx, cdpURL, session, headless, execPath)
+	if err != nil {
+		return err
+	}
+	defer b.Close()
+	return b.ClickAt(ctx, x, y, nil)
+}
+
+func cmdDoubleClickAt(ctx context.Context, cdpURL, session string, headless bool, execPath string, x, y float64) error {
+	b, err := connectBrowser(ctx, cdpURL, session, headless, execPath)
+	if err != nil {
+		return err
+	}
+	defer b.Close()
+	return b.DoubleClickAt(ctx, x, y)
+}
+
 func cmdFill(ctx context.Context, cdpURL, session string, headless bool, execPath string, args []string, value string) error {
 	if len(args) == 0 {
 		return fmt.Errorf("usage: vibe-browser fill <selector> --value <value>")
@@ -553,6 +594,24 @@ func cmdHover(ctx context.Context, cdpURL, session string, headless bool, execPa
 	}
 	defer b.Close()
 	return b.Hover(ctx, args[0])
+}
+
+func cmdMove(ctx context.Context, cdpURL, session string, headless bool, execPath string, x, y float64) error {
+	b, err := connectBrowser(ctx, cdpURL, session, headless, execPath)
+	if err != nil {
+		return err
+	}
+	defer b.Close()
+	return b.MoveMouse(ctx, x, y)
+}
+
+func cmdDrag(ctx context.Context, cdpURL, session string, headless bool, execPath string, startX, startY, endX, endY float64, steps int) error {
+	b, err := connectBrowser(ctx, cdpURL, session, headless, execPath)
+	if err != nil {
+		return err
+	}
+	defer b.Close()
+	return b.Drag(ctx, startX, startY, endX, endY, steps)
 }
 
 func cmdScroll(ctx context.Context, cdpURL, session string, headless bool, execPath string, x, y float64) error {

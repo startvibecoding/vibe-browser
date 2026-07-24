@@ -438,12 +438,16 @@ func (b *Browser) GetTitle(ctx context.Context) (string, error) {
 
 // Click clicks an element matching the selector.
 func (b *Browser) Click(ctx context.Context, selector string, opts *protocol.ClickOptions) error {
-	// First, find the element center coordinates
+	// First, find the element center coordinates.
 	x, y, err := b.resolveElementCenter(ctx, selector)
 	if err != nil {
 		return fmt.Errorf("click: %w", err)
 	}
+	return b.ClickAt(ctx, x, y, opts)
+}
 
+// ClickAt clicks viewport coordinates in CSS pixels.
+func (b *Browser) ClickAt(ctx context.Context, x, y float64, opts *protocol.ClickOptions) error {
 	button := "left"
 	clickCount := 1
 	if opts != nil {
@@ -456,41 +460,36 @@ func (b *Browser) Click(ctx context.Context, selector string, opts *protocol.Cli
 	}
 
 	client := b.getClient()
-
-	// Dispatch mousePressed
-	_, err = client.Send(ctx, "Input.dispatchMouseEvent", map[string]any{
-		"type":       "mousePressed",
-		"x":          x,
-		"y":          y,
-		"button":     button,
-		"clickCount": clickCount,
+	_, err := client.Send(ctx, "Input.dispatchMouseEvent", map[string]any{
+		"type": "mousePressed", "x": x, "y": y, "button": button, "clickCount": clickCount,
 	})
 	if err != nil {
 		return fmt.Errorf("click press: %w", err)
 	}
-
 	if opts != nil && opts.Delay > 0 {
 		time.Sleep(time.Duration(opts.Delay) * time.Millisecond)
 	}
-
-	// Dispatch mouseReleased
 	_, err = client.Send(ctx, "Input.dispatchMouseEvent", map[string]any{
-		"type":       "mouseReleased",
-		"x":          x,
-		"y":          y,
-		"button":     button,
-		"clickCount": clickCount,
+		"type": "mouseReleased", "x": x, "y": y, "button": button, "clickCount": clickCount,
 	})
 	if err != nil {
 		return fmt.Errorf("click release: %w", err)
 	}
-
 	return nil
 }
 
 // DoubleClick double-clicks an element.
 func (b *Browser) DoubleClick(ctx context.Context, selector string) error {
-	return b.Click(ctx, selector, &protocol.ClickOptions{ClickCount: 2})
+	x, y, err := b.resolveElementCenter(ctx, selector)
+	if err != nil {
+		return fmt.Errorf("double-click: %w", err)
+	}
+	return b.DoubleClickAt(ctx, x, y)
+}
+
+// DoubleClickAt double-clicks viewport coordinates in CSS pixels.
+func (b *Browser) DoubleClickAt(ctx context.Context, x, y float64) error {
+	return b.ClickAt(ctx, x, y, &protocol.ClickOptions{ClickCount: 2})
 }
 
 // Fill fills an input element with a value.
@@ -601,25 +600,53 @@ func (b *Browser) Hover(ctx context.Context, selector string) error {
 	if err != nil {
 		return fmt.Errorf("hover: %w", err)
 	}
+	return b.MoveMouse(ctx, x, y)
+}
 
-	client := b.getClient()
-	_, err = client.Send(ctx, "Input.dispatchMouseEvent", map[string]any{
-		"type": "mouseMoved",
-		"x":    x,
-		"y":    y,
+// MoveMouse moves the mouse to viewport coordinates in CSS pixels.
+func (b *Browser) MoveMouse(ctx context.Context, x, y float64) error {
+	_, err := b.getClient().Send(ctx, "Input.dispatchMouseEvent", map[string]any{
+		"type": "mouseMoved", "x": x, "y": y,
 	})
 	return err
 }
 
-// Scroll scrolls the page.
-func (b *Browser) Scroll(ctx context.Context, deltaX, deltaY float64) error {
+// Drag drags from one viewport coordinate to another in CSS pixels.
+func (b *Browser) Drag(ctx context.Context, startX, startY, endX, endY float64, steps int) error {
+	if steps < 1 {
+		steps = 1
+	}
 	client := b.getClient()
-	_, err := client.Send(ctx, "Input.dispatchMouseEvent", map[string]any{
-		"type":   "mouseWheel",
-		"x":      0,
-		"y":      0,
-		"deltaX": deltaX,
-		"deltaY": deltaY,
+	if _, err := client.Send(ctx, "Input.dispatchMouseEvent", map[string]any{
+		"type": "mousePressed", "x": startX, "y": startY, "button": "left", "clickCount": 1,
+	}); err != nil {
+		return fmt.Errorf("drag press: %w", err)
+	}
+	for i := 1; i <= steps; i++ {
+		progress := float64(i) / float64(steps)
+		if _, err := client.Send(ctx, "Input.dispatchMouseEvent", map[string]any{
+			"type": "mouseMoved", "x": startX + (endX-startX)*progress, "y": startY + (endY-startY)*progress, "button": "left", "buttons": 1,
+		}); err != nil {
+			return fmt.Errorf("drag move: %w", err)
+		}
+	}
+	if _, err := client.Send(ctx, "Input.dispatchMouseEvent", map[string]any{
+		"type": "mouseReleased", "x": endX, "y": endY, "button": "left", "clickCount": 1,
+	}); err != nil {
+		return fmt.Errorf("drag release: %w", err)
+	}
+	return nil
+}
+
+// Scroll scrolls the page at the viewport origin.
+func (b *Browser) Scroll(ctx context.Context, deltaX, deltaY float64) error {
+	return b.ScrollAt(ctx, 0, 0, deltaX, deltaY)
+}
+
+// ScrollAt scrolls at viewport coordinates in CSS pixels.
+func (b *Browser) ScrollAt(ctx context.Context, x, y, deltaX, deltaY float64) error {
+	_, err := b.getClient().Send(ctx, "Input.dispatchMouseEvent", map[string]any{
+		"type": "mouseWheel", "x": x, "y": y, "deltaX": deltaX, "deltaY": deltaY,
 	})
 	return err
 }

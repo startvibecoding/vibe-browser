@@ -47,12 +47,17 @@ type browserSession interface {
 	GoBack(context.Context) error
 	GoForward(context.Context) error
 	Click(context.Context, string, *protocol.ClickOptions) error
+	ClickAt(context.Context, float64, float64, *protocol.ClickOptions) error
 	DoubleClick(context.Context, string) error
+	DoubleClickAt(context.Context, float64, float64) error
 	Fill(context.Context, string, string) error
 	Type(context.Context, string, string, int) error
 	Press(context.Context, string) error
 	Hover(context.Context, string) error
+	MoveMouse(context.Context, float64, float64) error
+	Drag(context.Context, float64, float64, float64, float64, int) error
 	Scroll(context.Context, float64, float64) error
+	ScrollAt(context.Context, float64, float64, float64, float64) error
 	Focus(context.Context, string) error
 	Check(context.Context, string) error
 	Uncheck(context.Context, string) error
@@ -315,12 +320,34 @@ func (s *Server) executeCommand(ctx context.Context, action string, req map[stri
 		}
 		return protocol.Response{Success: true}
 
+	case "click_at":
+		x, okX := req["x"].(float64)
+		y, okY := req["y"].(float64)
+		if !okX || !okY {
+			return protocol.Response{Success: false, Error: "missing x or y"}
+		}
+		if err := s.browser.ClickAt(ctx, x, y, nil); err != nil {
+			return protocol.Response{Success: false, Error: err.Error()}
+		}
+		return protocol.Response{Success: true}
+
 	case "dblclick":
 		selector, _ := req["selector"].(string)
 		if selector == "" {
 			return protocol.Response{Success: false, Error: "missing selector"}
 		}
 		if err := s.browser.DoubleClick(ctx, selector); err != nil {
+			return protocol.Response{Success: false, Error: err.Error()}
+		}
+		return protocol.Response{Success: true}
+
+	case "dblclick_at":
+		x, okX := req["x"].(float64)
+		y, okY := req["y"].(float64)
+		if !okX || !okY {
+			return protocol.Response{Success: false, Error: "missing x or y"}
+		}
+		if err := s.browser.DoubleClickAt(ctx, x, y); err != nil {
 			return protocol.Response{Success: false, Error: err.Error()}
 		}
 		return protocol.Response{Success: true}
@@ -371,6 +398,34 @@ func (s *Server) executeCommand(ctx context.Context, action string, req map[stri
 		}
 		return protocol.Response{Success: true}
 
+	case "move":
+		x, okX := req["x"].(float64)
+		y, okY := req["y"].(float64)
+		if !okX || !okY {
+			return protocol.Response{Success: false, Error: "missing x or y"}
+		}
+		if err := s.browser.MoveMouse(ctx, x, y); err != nil {
+			return protocol.Response{Success: false, Error: err.Error()}
+		}
+		return protocol.Response{Success: true}
+
+	case "drag":
+		startX, okStartX := req["startX"].(float64)
+		startY, okStartY := req["startY"].(float64)
+		endX, okEndX := req["endX"].(float64)
+		endY, okEndY := req["endY"].(float64)
+		if !okStartX || !okStartY || !okEndX || !okEndY {
+			return protocol.Response{Success: false, Error: "missing drag coordinates"}
+		}
+		steps := 1
+		if value, ok := req["steps"].(float64); ok {
+			steps = int(value)
+		}
+		if err := s.browser.Drag(ctx, startX, startY, endX, endY, steps); err != nil {
+			return protocol.Response{Success: false, Error: err.Error()}
+		}
+		return protocol.Response{Success: true}
+
 	case "scroll":
 		deltaX := 0.0
 		deltaY := 0.0
@@ -381,6 +436,16 @@ func (s *Server) executeCommand(ctx context.Context, action string, req map[stri
 			deltaY = dy
 		}
 		if err := s.browser.Scroll(ctx, deltaX, deltaY); err != nil {
+			return protocol.Response{Success: false, Error: err.Error()}
+		}
+		return protocol.Response{Success: true}
+
+	case "scroll_at":
+		x, _ := req["x"].(float64)
+		y, _ := req["y"].(float64)
+		deltaX, _ := req["deltaX"].(float64)
+		deltaY, _ := req["deltaY"].(float64)
+		if err := s.browser.ScrollAt(ctx, x, y, deltaX, deltaY); err != nil {
 			return protocol.Response{Success: false, Error: err.Error()}
 		}
 		return protocol.Response{Success: true}

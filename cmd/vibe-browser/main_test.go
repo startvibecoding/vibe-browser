@@ -200,6 +200,20 @@ func TestCommandActions(t *testing.T) {
 			method: "Input.dispatchMouseEvent",
 		},
 		{
+			name: "click at",
+			run: func(ctx context.Context) error {
+				return cmdClickAt(ctx, "", "default", true, "", 10, 20)
+			},
+			method: "Input.dispatchMouseEvent",
+		},
+		{
+			name: "double click at",
+			run: func(ctx context.Context) error {
+				return cmdDoubleClickAt(ctx, "", "default", true, "", 10, 20)
+			},
+			method: "Input.dispatchMouseEvent",
+		},
+		{
 			name: "fill",
 			run: func(ctx context.Context) error {
 				return cmdFill(ctx, "", "default", true, "", []string{"input"}, "abc")
@@ -233,6 +247,20 @@ func TestCommandActions(t *testing.T) {
 			},
 			queue: func(fake *cmdFakeCDP) {
 				fake.queue("Runtime.evaluate", cmdRuntimeResult(map[string]any{"x": 1, "y": 2, "width": 10, "height": 20}))
+			},
+			method: "Input.dispatchMouseEvent",
+		},
+		{
+			name: "move",
+			run: func(ctx context.Context) error {
+				return cmdMove(ctx, "", "default", true, "", 10, 20)
+			},
+			method: "Input.dispatchMouseEvent",
+		},
+		{
+			name: "drag",
+			run: func(ctx context.Context) error {
+				return cmdDrag(ctx, "", "default", true, "", 1, 2, 3, 4, 2)
 			},
 			method: "Input.dispatchMouseEvent",
 		},

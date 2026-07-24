@@ -303,6 +303,66 @@ func TestBrowserInputMethods(t *testing.T) {
 	assert.Contains(t, methods, "Input.dispatchKeyEvent")
 }
 
+func TestBrowserCoordinateInputMethods(t *testing.T) {
+	f := newFakeCDP()
+	b := New(f, nil)
+	ctx := context.Background()
+
+	require.NoError(t, b.ClickAt(ctx, 10, 20, &protocol.ClickOptions{Button: "right", Delay: 1}))
+	require.NoError(t, b.DoubleClickAt(ctx, 30, 40))
+	require.NoError(t, b.MoveMouse(ctx, 50, 60))
+	require.NoError(t, b.Drag(ctx, 0, 10, 30, 40, 3))
+	require.NoError(t, b.ScrollAt(ctx, 70, 80, 5, 6))
+
+	require.Len(t, f.calls, 11)
+	first := f.calls[0].params.(map[string]any)
+	assert.Equal(t, "mousePressed", first["type"])
+	assert.Equal(t, float64(10), first["x"])
+	assert.Equal(t, float64(20), first["y"])
+	assert.Equal(t, "right", first["button"])
+
+	doubleClick := f.calls[2].params.(map[string]any)
+	assert.Equal(t, 2, doubleClick["clickCount"])
+	assert.Equal(t, float64(30), doubleClick["x"])
+	assert.Equal(t, float64(40), doubleClick["y"])
+
+	move := f.calls[4].params.(map[string]any)
+	assert.Equal(t, "mouseMoved", move["type"])
+	assert.Equal(t, float64(50), move["x"])
+	assert.Equal(t, float64(60), move["y"])
+
+	dragMoves := []struct{ x, y float64 }{{10, 20}, {20, 30}, {30, 40}}
+	for i, want := range dragMoves {
+		params := f.calls[6+i].params.(map[string]any)
+		assert.Equal(t, "mouseMoved", params["type"])
+		assert.Equal(t, want.x, params["x"])
+		assert.Equal(t, want.y, params["y"])
+		assert.Equal(t, 1, params["buttons"])
+	}
+	dragRelease := f.calls[9].params.(map[string]any)
+	assert.Equal(t, "mouseReleased", dragRelease["type"])
+	assert.Equal(t, float64(30), dragRelease["x"])
+	assert.Equal(t, float64(40), dragRelease["y"])
+
+	scroll := f.calls[10].params.(map[string]any)
+	assert.Equal(t, "mouseWheel", scroll["type"])
+	assert.Equal(t, float64(70), scroll["x"])
+	assert.Equal(t, float64(80), scroll["y"])
+	assert.Equal(t, float64(5), scroll["deltaX"])
+	assert.Equal(t, float64(6), scroll["deltaY"])
+}
+
+func TestBrowserDragDefaultsNonPositiveStepsToOne(t *testing.T) {
+	f := newFakeCDP()
+	b := New(f, nil)
+
+	require.NoError(t, b.Drag(context.Background(), 1, 2, 3, 4, 0))
+	require.Len(t, f.calls, 3)
+	move := f.calls[1].params.(map[string]any)
+	assert.Equal(t, float64(3), move["x"])
+	assert.Equal(t, float64(4), move["y"])
+}
+
 func TestBrowserDoubleClick(t *testing.T) {
 	f := newFakeCDP()
 	b := New(f, nil)

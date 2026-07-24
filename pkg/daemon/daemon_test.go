@@ -60,8 +60,15 @@ func (f *fakeBrowser) GoForward(ctx context.Context) error {
 func (f *fakeBrowser) Click(ctx context.Context, selector string, opts *protocol.ClickOptions) error {
 	return f.record("Click", selector, opts)
 }
+func (f *fakeBrowser) ClickAt(ctx context.Context, x, y float64, opts *protocol.ClickOptions) error {
+	return f.record("ClickAt", x, y, opts)
+}
+
 func (f *fakeBrowser) DoubleClick(ctx context.Context, selector string) error {
 	return f.record("DoubleClick", selector)
+}
+func (f *fakeBrowser) DoubleClickAt(ctx context.Context, x, y float64) error {
+	return f.record("DoubleClickAt", x, y)
 }
 func (f *fakeBrowser) Fill(ctx context.Context, selector, value string) error {
 	return f.record("Fill", selector, value)
@@ -73,8 +80,18 @@ func (f *fakeBrowser) Press(ctx context.Context, key string) error { return f.re
 func (f *fakeBrowser) Hover(ctx context.Context, selector string) error {
 	return f.record("Hover", selector)
 }
+func (f *fakeBrowser) MoveMouse(ctx context.Context, x, y float64) error {
+	return f.record("MoveMouse", x, y)
+}
+func (f *fakeBrowser) Drag(ctx context.Context, startX, startY, endX, endY float64, steps int) error {
+	return f.record("Drag", startX, startY, endX, endY, steps)
+}
+
 func (f *fakeBrowser) Scroll(ctx context.Context, deltaX, deltaY float64) error {
 	return f.record("Scroll", deltaX, deltaY)
+}
+func (f *fakeBrowser) ScrollAt(ctx context.Context, x, y, deltaX, deltaY float64) error {
+	return f.record("ScrollAt", x, y, deltaX, deltaY)
 }
 func (f *fakeBrowser) Focus(ctx context.Context, selector string) error {
 	return f.record("Focus", selector)
@@ -196,12 +213,17 @@ func TestExecuteCommandDispatch(t *testing.T) {
 		{"back", "back", nil, "GoBack"},
 		{"forward", "forward", nil, "GoForward"},
 		{"click", "click", map[string]any{"selector": "#a"}, "Click"},
+		{"click at", "click_at", map[string]any{"x": float64(1), "y": float64(2)}, "ClickAt"},
 		{"dblclick", "dblclick", map[string]any{"selector": "#a"}, "DoubleClick"},
+		{"dblclick at", "dblclick_at", map[string]any{"x": float64(1), "y": float64(2)}, "DoubleClickAt"},
 		{"fill", "fill", map[string]any{"selector": "#a", "value": "x"}, "Fill"},
 		{"type", "type", map[string]any{"selector": "#a", "text": "x", "delay": float64(1)}, "Type"},
 		{"press", "press", map[string]any{"key": "Enter"}, "Press"},
 		{"hover", "hover", map[string]any{"selector": "#a"}, "Hover"},
+		{"move", "move", map[string]any{"x": float64(1), "y": float64(2)}, "MoveMouse"},
+		{"drag", "drag", map[string]any{"startX": float64(1), "startY": float64(2), "endX": float64(3), "endY": float64(4), "steps": float64(2)}, "Drag"},
 		{"scroll", "scroll", map[string]any{"deltaX": float64(1), "deltaY": float64(2)}, "Scroll"},
+		{"scroll at", "scroll_at", map[string]any{"x": float64(1), "y": float64(2), "deltaX": float64(3), "deltaY": float64(4)}, "ScrollAt"},
 		{"focus", "focus", map[string]any{"selector": "#a"}, "Focus"},
 		{"check", "check", map[string]any{"selector": "#a"}, "Check"},
 		{"uncheck", "uncheck", map[string]any{"selector": "#a"}, "Uncheck"},
@@ -302,6 +324,10 @@ func TestExecuteCommandValidationAndErrors(t *testing.T) {
 	}{
 		{"navigate", nil, "missing url"},
 		{"click", nil, "missing selector"},
+		{"click_at", nil, "missing x or y"},
+		{"dblclick_at", nil, "missing x or y"},
+		{"move", nil, "missing x or y"},
+		{"drag", nil, "missing drag coordinates"},
 		{"fill", nil, "missing selector"},
 		{"type", nil, "missing selector"},
 		{"press", nil, "missing key"},

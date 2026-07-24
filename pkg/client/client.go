@@ -286,7 +286,14 @@ func (c *Client) Click(ctx context.Context, selector string) error {
 	return c.browser.Click(ctx, selector, nil)
 }
 
-// DoubleClick double-clicks an element.
+// ClickAt clicks viewport coordinates in CSS pixels.
+func (c *Client) ClickAt(ctx context.Context, x, y float64) error {
+	if c.daemon {
+		return c.daemonExec(ctx, "click_at", map[string]any{"x": x, "y": y})
+	}
+	return c.browser.ClickAt(ctx, x, y, nil)
+}
+
 func (c *Client) DoubleClick(ctx context.Context, selector string) error {
 	if c.daemon {
 		return c.daemonExec(ctx, "dblclick", map[string]any{"selector": selector})
@@ -294,7 +301,14 @@ func (c *Client) DoubleClick(ctx context.Context, selector string) error {
 	return c.browser.DoubleClick(ctx, selector)
 }
 
-// Fill fills an input element.
+// DoubleClickAt double-clicks viewport coordinates in CSS pixels.
+func (c *Client) DoubleClickAt(ctx context.Context, x, y float64) error {
+	if c.daemon {
+		return c.daemonExec(ctx, "dblclick_at", map[string]any{"x": x, "y": y})
+	}
+	return c.browser.DoubleClickAt(ctx, x, y)
+}
+
 func (c *Client) Fill(ctx context.Context, selector string, value string) error {
 	if c.daemon {
 		return c.daemonExec(ctx, "fill", map[string]any{"selector": selector, "value": value})
@@ -326,7 +340,30 @@ func (c *Client) Hover(ctx context.Context, selector string) error {
 	return c.browser.Hover(ctx, selector)
 }
 
-// Scroll scrolls the page.
+// MoveMouse moves the mouse to viewport coordinates in CSS pixels.
+func (c *Client) MoveMouse(ctx context.Context, x, y float64) error {
+	if c.daemon {
+		return c.daemonExec(ctx, "move", map[string]any{"x": x, "y": y})
+	}
+	return c.browser.MoveMouse(ctx, x, y)
+}
+
+// Drag drags between viewport coordinates in CSS pixels.
+func (c *Client) Drag(ctx context.Context, startX, startY, endX, endY float64, steps int) error {
+	if c.daemon {
+		return c.daemonExec(ctx, "drag", map[string]any{"startX": startX, "startY": startY, "endX": endX, "endY": endY, "steps": steps})
+	}
+	return c.browser.Drag(ctx, startX, startY, endX, endY, steps)
+}
+
+// ScrollAt scrolls at viewport coordinates in CSS pixels.
+func (c *Client) ScrollAt(ctx context.Context, x, y, deltaX, deltaY float64) error {
+	if c.daemon {
+		return c.daemonExec(ctx, "scroll_at", map[string]any{"x": x, "y": y, "deltaX": deltaX, "deltaY": deltaY})
+	}
+	return c.browser.ScrollAt(ctx, x, y, deltaX, deltaY)
+}
+
 func (c *Client) Scroll(ctx context.Context, deltaX, deltaY float64) error {
 	if c.daemon {
 		return c.daemonExec(ctx, "scroll", map[string]any{"deltaX": deltaX, "deltaY": deltaY})
