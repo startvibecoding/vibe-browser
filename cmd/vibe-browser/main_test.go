@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/startvibecoding/vibe-browser/internal/chrome"
@@ -381,7 +382,7 @@ func TestCommandGetIsEvalSetAndCookies(t *testing.T) {
 		{
 			name: "get text",
 			run: func(ctx context.Context) error {
-				return cmdGet(ctx, "", "default", true, "", []string{"text", "h1"})
+				return cmdGet(ctx, "", "default", true, "", []string{"text", "h1"}, protocol.DefaultHTMLMaxBytes)
 			},
 			queue: func(fake *cmdFakeCDP) {
 				fake.queue("Runtime.evaluate", cmdRuntimeResult("Hello"))
@@ -391,7 +392,7 @@ func TestCommandGetIsEvalSetAndCookies(t *testing.T) {
 		{
 			name: "get html",
 			run: func(ctx context.Context) error {
-				return cmdGet(ctx, "", "default", true, "", []string{"html"})
+				return cmdGet(ctx, "", "default", true, "", []string{"html"}, protocol.DefaultHTMLMaxBytes)
 			},
 			queue: func(fake *cmdFakeCDP) {
 				fake.queue("Runtime.evaluate", cmdRuntimeResult("<html></html>"))
@@ -401,7 +402,7 @@ func TestCommandGetIsEvalSetAndCookies(t *testing.T) {
 		{
 			name: "get value",
 			run: func(ctx context.Context) error {
-				return cmdGet(ctx, "", "default", true, "", []string{"value", "input"})
+				return cmdGet(ctx, "", "default", true, "", []string{"value", "input"}, protocol.DefaultHTMLMaxBytes)
 			},
 			queue: func(fake *cmdFakeCDP) {
 				fake.queue("Runtime.evaluate", cmdRuntimeResult("abc"))
@@ -411,7 +412,7 @@ func TestCommandGetIsEvalSetAndCookies(t *testing.T) {
 		{
 			name: "get attr",
 			run: func(ctx context.Context) error {
-				return cmdGet(ctx, "", "default", true, "", []string{"attr", "a", "href"})
+				return cmdGet(ctx, "", "default", true, "", []string{"attr", "a", "href"}, protocol.DefaultHTMLMaxBytes)
 			},
 			queue: func(fake *cmdFakeCDP) {
 				fake.queue("Runtime.evaluate", cmdRuntimeResult("/next"))
@@ -421,7 +422,7 @@ func TestCommandGetIsEvalSetAndCookies(t *testing.T) {
 		{
 			name: "get url",
 			run: func(ctx context.Context) error {
-				return cmdGet(ctx, "", "default", true, "", []string{"url"})
+				return cmdGet(ctx, "", "default", true, "", []string{"url"}, protocol.DefaultHTMLMaxBytes)
 			},
 			queue: func(fake *cmdFakeCDP) {
 				fake.queue("Runtime.evaluate", cmdRuntimeResult("https://example.com"))
@@ -431,7 +432,7 @@ func TestCommandGetIsEvalSetAndCookies(t *testing.T) {
 		{
 			name: "get title",
 			run: func(ctx context.Context) error {
-				return cmdGet(ctx, "", "default", true, "", []string{"title"})
+				return cmdGet(ctx, "", "default", true, "", []string{"title"}, protocol.DefaultHTMLMaxBytes)
 			},
 			queue: func(fake *cmdFakeCDP) {
 				fake.queue("Runtime.evaluate", cmdRuntimeResult("Title"))
@@ -536,6 +537,51 @@ func TestCommandGetIsEvalSetAndCookies(t *testing.T) {
 	}
 }
 
+func TestCommandGetHTMLMaxBytes(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("default cap truncates oversized html with a notice", func(t *testing.T) {
+		fake := newCmdFakeCDP()
+		big := strings.Repeat("x", protocol.DefaultHTMLMaxBytes+1000)
+		fake.queue("Runtime.evaluate", cmdRuntimeResult(big))
+		withCommandBrowser(t, fake)
+
+		out, err := captureStdout(t, func() error {
+			return cmdGet(ctx, "", "default", true, "", []string{"html"}, protocol.DefaultHTMLMaxBytes)
+		})
+		require.NoError(t, err)
+		// fmt.Println adds a trailing newline.
+		assert.LessOrEqual(t, len(out), protocol.DefaultHTMLMaxBytes+1)
+		assert.Contains(t, out, "[truncated:")
+		assert.Contains(t, out, "use a narrower selector or GetText")
+	})
+
+	t.Run("max-bytes 0 returns the full document", func(t *testing.T) {
+		fake := newCmdFakeCDP()
+		fake.queue("Runtime.evaluate", cmdRuntimeResult("<html>full</html>"))
+		withCommandBrowser(t, fake)
+
+		out, err := captureStdout(t, func() error {
+			return cmdGet(ctx, "", "default", true, "", []string{"html"}, 0)
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "<html>full</html>\n", out)
+	})
+
+	t.Run("custom small cap is honored", func(t *testing.T) {
+		fake := newCmdFakeCDP()
+		fake.queue("Runtime.evaluate", cmdRuntimeResult(strings.Repeat("y", 1000)))
+		withCommandBrowser(t, fake)
+
+		out, err := captureStdout(t, func() error {
+			return cmdGet(ctx, "", "default", true, "", []string{"html"}, 200)
+		})
+		require.NoError(t, err)
+		assert.LessOrEqual(t, len(out), 201) // content+notice+newline
+		assert.Contains(t, out, "[truncated: 1000 bytes total")
+	})
+}
+
 func TestCommandWaitsAndUsageErrors(t *testing.T) {
 	ctx := context.Background()
 
@@ -558,10 +604,10 @@ func TestCommandWaitsAndUsageErrors(t *testing.T) {
 		{"check", cmdCheck(ctx, "", "default", true, "", nil)},
 		{"uncheck", cmdUncheck(ctx, "", "default", true, "", nil)},
 		{"select", cmdSelect(ctx, "", "default", true, "", nil, "")},
-		{"get", cmdGet(ctx, "", "default", true, "", nil)},
-		{"get text", cmdGet(ctx, "", "default", true, "", []string{"text"})},
-		{"get attr", cmdGet(ctx, "", "default", true, "", []string{"attr", "a"})},
-		{"get unknown", cmdGet(ctx, "", "default", true, "", []string{"missing"})},
+		{"get", cmdGet(ctx, "", "default", true, "", nil, protocol.DefaultHTMLMaxBytes)},
+		{"get text", cmdGet(ctx, "", "default", true, "", []string{"text"}, protocol.DefaultHTMLMaxBytes)},
+		{"get attr", cmdGet(ctx, "", "default", true, "", []string{"attr", "a"}, protocol.DefaultHTMLMaxBytes)},
+		{"get unknown", cmdGet(ctx, "", "default", true, "", []string{"missing"}, protocol.DefaultHTMLMaxBytes)},
 		{"is", cmdIs(ctx, "", "default", true, "", nil)},
 		{"is unknown", cmdIs(ctx, "", "default", true, "", []string{"missing", "x"})},
 		{"eval", cmdEval(ctx, "", "default", true, "", nil)},

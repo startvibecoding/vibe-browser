@@ -155,6 +155,7 @@ func run(ctx context.Context, argv []string) int {
 	var scrollX, scrollY float64
 	var x, y, endX, endY float64
 	var steps int
+	var maxBytes int
 
 	switch command {
 	case "fill", "select":
@@ -170,6 +171,11 @@ func run(ctx context.Context, argv []string) int {
 		fs.BoolVar(&interactive, "interactive", false, "Only show interactive elements")
 		fs.BoolVar(&interactive, "i", false, "Only show interactive elements")
 		fs.BoolVar(&compact, "compact", false, "Compact output")
+	case "get":
+		// Max bytes for `get html` output. Defaults to the safe 50 KB cap so
+		// piping HTML to other tools cannot blow up downstream; pass 0 to
+		// request the full document untruncated.
+		fs.IntVar(&maxBytes, "max-bytes", protocol.DefaultHTMLMaxBytes, "Max bytes for HTML output (0 = unlimited)")
 	case "set":
 		if hasArg(args, "viewport") {
 			fs.IntVar(&width, "width", 1280, "Viewport width")
@@ -248,7 +254,7 @@ func run(ctx context.Context, argv []string) int {
 	case "screenshot":
 		err = cmdScreenshot(ctx, cdpURL, session, headless, execPath, format, fullPage, output)
 	case "get":
-		err = cmdGet(ctx, cdpURL, session, headless, execPath, args)
+		err = cmdGet(ctx, cdpURL, session, headless, execPath, args, maxBytes)
 	case "is":
 		err = cmdIs(ctx, cdpURL, session, headless, execPath, args)
 	case "eval":
@@ -317,7 +323,7 @@ Commands:
   select <selector>       Select option (--value required)
   snapshot                Capture accessibility tree
   screenshot              Capture screenshot
-  get <subcommand>        Get element properties
+  get <subcommand>        Get element properties (html supports --max-bytes)
   is <subcommand>         Check element state
   eval <expression>       Evaluate JavaScript
   wait <subcommand>       Wait for conditions
@@ -713,7 +719,7 @@ func cmdScreenshot(ctx context.Context, cdpURL, session string, headless bool, e
 	return nil
 }
 
-func cmdGet(ctx context.Context, cdpURL, session string, headless bool, execPath string, args []string) error {
+func cmdGet(ctx context.Context, cdpURL, session string, headless bool, execPath string, args []string, maxBytes int) error {
 	if len(args) == 0 {
 		return fmt.Errorf("usage: vibe-browser get <text|html|value|attr|url|title> [selector]")
 	}
@@ -741,7 +747,9 @@ func cmdGet(ctx context.Context, cdpURL, session string, headless bool, execPath
 		if len(args) > 1 {
 			selector = args[1]
 		}
-		html, err := b.GetHTML(ctx, selector)
+		// Honor the --max-bytes flag. The flag defaults to the safe 50 KB
+		// cap; passing --max-bytes 0 requests the full document.
+		html, err := b.GetHTMLWithOptions(ctx, selector, &protocol.HTMLOptions{MaxBytes: maxBytes})
 		if err != nil {
 			return err
 		}

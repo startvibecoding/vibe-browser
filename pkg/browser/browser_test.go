@@ -6,11 +6,14 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/startvibecoding/vibe-browser/pkg/cdp"
 	"github.com/startvibecoding/vibe-browser/pkg/protocol"
@@ -535,6 +538,175 @@ func TestBrowserCDPClientForFakeReturnsNil(t *testing.T) {
 
 func TestFormatAXTreeEmpty(t *testing.T) {
 	assert.Equal(t, "(empty page)", formatAXTree(nil, nil))
+}
+
+func TestTruncateHTMLNoLimitWhenUnlimited(t *testing.T) {
+	big := strings.Repeat("x", 1000)
+	// nil opts applies the default 50KB cap, so 1KB fits untouched.
+	assert.Equal(t, big, truncateHTML(big, nil))
+	// non-nil opts with MaxBytes == 0 explicitly disables byte truncation.
+	assert.Equal(t, big, truncateHTML(big, &protocol.HTMLOptions{MaxBytes: 0}))
+	// a MaxBytes larger than the content returns it untouched.
+	assert.Equal(t, big, truncateHTML(big, &protocol.HTMLOptions{MaxBytes: 2000}))
+}
+
+func TestTruncateHTMLAppliesByteCapWithNotice(t *testing.T) {
+	html := strings.Repeat("x", 500)
+	got := truncateHTML(html, &protocol.HTMLOptions{MaxBytes: 100})
+	assert.LessOrEqual(t, len(got), 100)
+	assert.Contains(t, got, "[truncated: 500 bytes total")
+	assert.Contains(t, got, "use a narrower selector or GetText")
+	// The original content prefix is preserved.
+	assert.True(t, strings.HasPrefix(got, strings.Repeat("x", 1)))
+}
+
+func TestTruncateHTMLAppliesDefaultCapViaGetHTML(t *testing.T) {
+	f := newFakeCDP()
+	b := New(f, nil)
+	// Exceed the 50 KB default so GetHTML (no opts) truncates.
+	big := strings.Repeat("a", protocol.DefaultHTMLMaxBytes+2000)
+	f.queue("Runtime.evaluate", runtimeResult(big))
+
+	got, err := b.GetHTML(context.Background(), "")
+	require.NoError(t, err)
+	assert.LessOrEqual(t, len(got), protocol.DefaultHTMLMaxBytes)
+	assert.Contains(t, got, fmt.Sprintf("[truncated: %d bytes total", len(big)))
+}
+
+func TestGetHTMLWithOptionsUnlimitedOnExplicitZero(t *testing.T) {
+	f := newFakeCDP()
+	b := New(f, nil)
+	big := strings.Repeat("a", 2000)
+	f.queue("Runtime.evaluate", runtimeResult(big))
+
+	got, err := b.GetHTMLWithOptions(context.Background(), "", &protocol.HTMLOptions{MaxBytes: 0})
+	require.NoError(t, err)
+	assert.Equal(t, big, got)
+}
+
+func TestGetHTMLWithOptionsSelector(t *testing.T) {
+	f := newFakeCDP()
+	b := New(f, nil)
+	f.queue("Runtime.evaluate", runtimeResult("<h1>Hi</h1>"))
+
+	got, err := b.GetHTMLWithOptions(context.Background(), "h1", &protocol.HTMLOptions{MaxBytes: 100})
+	require.NoError(t, err)
+	assert.Equal(t, "<h1>Hi</h1>", got)
+}
+
+func TestTruncateHTMLRuneAligned(t *testing.T) {
+	// multi-byte runes: each 'é' is 2 bytes. A byte cap that lands mid-rune
+	// must back up to a rune boundary so the result stays valid UTF-8.
+	html := strings.Repeat("é", 100) // 200 bytes
+	got := truncateHTML(html, &protocol.HTMLOptions{MaxBytes: 99})
+	assert.LessOrEqual(t, len(got), 99)
+	assert.True(t, utf8.ValidString(got))
+}
+
+func TestTruncateHTMLAppliesCharCap(t *testing.T) {
+	html := strings.Repeat("z", 500)
+	got := truncateHTML(html, &protocol.HTMLOptions{MaxChars: 10})
+	assert.Contains(t, got, "[truncated: 500 bytes total, 500 chars total")
+	// The visible prefix is capped to the char budget (minus the notice room
+	// only matters for the byte path; char path keeps the full 10 runes).
+	prefix := strings.TrimSuffix(got, got[strings.Index(got, "[truncated"):])
+	runeCount := utf8.RuneCountInString(prefix)
+	assert.LessOrEqual(t, runeCount, 10)
+}
+
+func TestTruncateHTMLTinyCapFallsBackToShortNotice(t *testing.T) {
+	// maxBytes (20) is smaller than the full notice (~88 bytes) but larger
+	// than the short marker "[truncated]" (11). The result must still respect
+	// the hard 20-byte cap and carry a marker.
+	html := strings.Repeat("x", 1000)
+	got := truncateHTML(html, &protocol.HTMLOptions{MaxBytes: 20})
+	assert.LessOrEqual(t, len(got), 20)
+	assert.Contains(t, got, "[truncated]")
+	assert.NotContains(t, got, "bytes total")
+}
+
+func TestTruncateHTMLTooSmallForAnyNotice(t *testing.T) {
+	// maxBytes (5) is smaller than even "[truncated]"; the result is just
+	// rune-aligned content with no notice, still honoring the cap.
+	html := strings.Repeat("x", 1000)
+	got := truncateHTML(html, &protocol.HTMLOptions{MaxBytes: 5})
+	assert.LessOrEqual(t, len(got), 5)
+	assert.NotContains(t, got, "[")
+}
+
+func TestRuneAlignedPrefix(t *testing.T) {
+	assert.Equal(t, "", runeAlignedPrefix("abc", 0))
+	assert.Equal(t, "ab", runeAlignedPrefix("abc", 2))
+	// multi-byte: each 'é' is 2 bytes; n=5 yields two whole runes (4 bytes).
+	assert.Equal(t, strings.Repeat("é", 2), runeAlignedPrefix(strings.Repeat("é", 10), 5))
+	// n larger than the string returns the whole string.
+	assert.Equal(t, "abc", runeAlignedPrefix("abc", 99))
+	// negative budget yields an empty prefix.
+	assert.Equal(t, "", runeAlignedPrefix("abc", -1))
+}
+
+func TestFormatAXTreeInteractiveEmptyReturnsMarker(t *testing.T) {
+	// Page has nodes but none are interactive: an interactive snapshot must
+	// not return "" (which agents read as "page is blank").
+	nodes := []AXNode{
+		{NodeID: "1", Role: &AXValue{Value: "RootWebArea"}, Name: &AXValue{Value: "Page"}, ChildIDs: []string{"2"}},
+		{NodeID: "2", Role: &AXValue{Value: "paragraph"}, Name: &AXValue{Value: "Just text"}},
+	}
+	got := formatAXTree(nodes, &protocol.SnapshotOptions{Interactive: true})
+	assert.NotEqual(t, "", got)
+	assert.Contains(t, got, "no interactive elements found")
+	assert.Contains(t, got, "1 top-level nodes")
+	assert.Contains(t, got, "retry without interactive=true")
+}
+
+func TestFormatAXTreeContenteditableSurfacedAsEditor(t *testing.T) {
+	// A ProseMirror-style editor: the editable container has a non-interactive
+	// role ("generic") plus an "editable" property. It must be surfaced with a
+	// reference ID and an editor label, even in interactive mode.
+	nodes := []AXNode{
+		{NodeID: "1", Role: &AXValue{Value: "RootWebArea"}, Name: &AXValue{Value: "Page"}, ChildIDs: []string{"2"}},
+		{
+			NodeID:     "2",
+			Role:       &AXValue{Value: "generic"},
+			Name:       &AXValue{Value: ""},
+			Properties: []AXProperty{{Name: "editable", Value: AXValue{Value: "richtext"}}},
+			ChildIDs:   []string{"3"},
+		},
+		{NodeID: "3", Role: &AXValue{Value: "paragraph"}, Name: &AXValue{Value: "hello"}},
+	}
+	got := formatAXTree(nodes, &protocol.SnapshotOptions{Interactive: true})
+	assert.Contains(t, got, "[1] editor")
+	assert.Contains(t, got, "[editable:richtext]")
+	// The non-editable paragraph child is not surfaced in interactive mode.
+	assert.NotContains(t, got, "paragraph")
+}
+
+func TestFormatAXTreeInteractiveStillShowsStandardRoles(t *testing.T) {
+	nodes := []AXNode{
+		{NodeID: "1", Role: &AXValue{Value: "RootWebArea"}, Name: &AXValue{Value: "Page"}, ChildIDs: []string{"2", "3"}},
+		{NodeID: "2", Role: &AXValue{Value: "button"}, Name: &AXValue{Value: "Save"}},
+		{NodeID: "3", Role: &AXValue{Value: "slider"}, Name: &AXValue{Value: "Volume"}},
+	}
+	got := formatAXTree(nodes, &protocol.SnapshotOptions{Interactive: true})
+	assert.Contains(t, got, "[1] button Save")
+	// slider/spinbutton/searchbox now get ref IDs too (previously they were
+	// filtered in but never received a ref).
+	assert.Contains(t, got, "[2] slider Volume")
+}
+
+func TestEditableStateDetectsContenteditable(t *testing.T) {
+	assert.Equal(t, "richtext", editableState(&AXNode{
+		Properties: []AXProperty{{Name: "editable", Value: AXValue{Value: "richtext"}}},
+	}))
+	assert.Equal(t, "plaintext", editableState(&AXNode{
+		Properties: []AXProperty{{Name: "editable", Value: AXValue{Value: "plaintext"}}},
+	}))
+	assert.Equal(t, "", editableState(&AXNode{
+		Properties: []AXProperty{{Name: "focusable", Value: AXValue{Value: true}}},
+	}))
+	assert.Equal(t, "", editableState(&AXNode{
+		Properties: []AXProperty{{Name: "editable", Value: AXValue{Value: "false"}}},
+	}))
 }
 
 func TestExtractHostPort(t *testing.T) {

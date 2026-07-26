@@ -44,12 +44,27 @@ vibe-browser snapshot                # Full accessibility tree
 vibe-browser snapshot --interactive  # Interactive elements only
 vibe-browser snapshot --interactive --compact  # Compact mode
 vibe-browser get text <selector>     # Get element text
-vibe-browser get html <selector>     # Get element HTML
+vibe-browser get html <selector>     # Get element HTML (capped at 50 KB by default)
+vibe-browser get html <selector> --max-bytes 0       # Get full HTML, no truncation
+vibe-browser get html <selector> --max-bytes 10240   # Cap at 10 KB
 vibe-browser get value <selector>    # Get input value
 vibe-browser get attr <selector> <attr>  # Get attribute
 vibe-browser get url                 # Get current URL
 vibe-browser get title               # Get page title
 ```
+
+With `snapshot --interactive`, contenteditable rich-text editors (e.g.
+ProseMirror, Quill) are surfaced as `editor` nodes with an `[editable:...]`
+marker so agents can target them. If a page has no interactive elements at
+all, the command prints `(no interactive elements found; page has N
+top-level nodes, retry without interactive=true)` instead of an empty string
+— that means the page is not blank, retry without `--interactive`.
+
+> **Size cap on `get html`**: by default the result is truncated to 50 KB and
+> a `[truncated: N bytes total, ...]` notice is appended so large pages cannot
+> blow up downstream LLM context. Pass `--max-bytes 0` for the full document
+> or `--max-bytes <n>` for a custom cap. Use a narrower selector or `get text`
+> when you only need part of the page.
 
 ## State Checking
 

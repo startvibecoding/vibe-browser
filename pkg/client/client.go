@@ -420,11 +420,30 @@ func (c *Client) GetText(ctx context.Context, selector string) (string, error) {
 }
 
 // GetHTML returns the HTML content.
+//
+// The result is capped to protocol.DefaultHTMLMaxBytes (50 KB) by default;
+// use GetHTMLWithOptions to opt out or set a custom cap.
 func (c *Client) GetHTML(ctx context.Context, selector string) (string, error) {
 	if c.daemon {
+		// Omit maxBytes so the daemon applies its safe default.
 		return daemonValue[string](ctx, c, "get_html", map[string]any{"selector": selector})
 	}
 	return c.browser.GetHTML(ctx, selector)
+}
+
+// GetHTMLWithOptions returns the HTML content with explicit size control.
+// In daemon mode the options are forwarded as maxBytes/maxChars; a non-nil
+// opts with MaxBytes == 0 disables byte truncation (full document).
+func (c *Client) GetHTMLWithOptions(ctx context.Context, selector string, opts *protocol.HTMLOptions) (string, error) {
+	if c.daemon {
+		extra := map[string]any{"selector": selector}
+		if opts != nil {
+			extra["maxBytes"] = opts.MaxBytes
+			extra["maxChars"] = opts.MaxChars
+		}
+		return daemonValue[string](ctx, c, "get_html", extra)
+	}
+	return c.browser.GetHTMLWithOptions(ctx, selector, opts)
 }
 
 // GetValue returns the value of an input element.

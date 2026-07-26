@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -283,6 +284,50 @@ func TestConnectAndDaemonMethods(t *testing.T) {
 	assert.Contains(t, seen, "cookies_set")
 }
 
+func TestClientGetHTMLWithOptionsDaemonForwardsMaxBytes(t *testing.T) {
+	var capturedSelector string
+	var capturedMaxBytes any
+	var capturedMaxChars any
+	var maxBytesSeen bool
+	var maxCharsSeen bool
+	stub := stubDaemonDialer(t, func(req map[string]any) protocol.Response {
+		if req["action"] == "get_html" {
+			capturedSelector, _ = req["selector"].(string)
+			if v, ok := req["maxBytes"]; ok {
+				maxBytesSeen = true
+				capturedMaxBytes = v
+			}
+			if v, ok := req["maxChars"]; ok {
+				maxCharsSeen = true
+				capturedMaxChars = v
+			}
+		}
+		return responseData(t, "<html></html>")
+	})
+	defer stub.Restore()
+
+	c, err := Connect(context.Background(), &Options{Session: "fwd", DaemonSocketDir: t.TempDir()})
+	require.NoError(t, err)
+	ctx := context.Background()
+
+	// Custom cap is forwarded to the daemon.
+	got, err := c.GetHTMLWithOptions(ctx, "#main", &protocol.HTMLOptions{MaxBytes: 2048, MaxChars: 100})
+	require.NoError(t, err)
+	assert.Equal(t, "<html></html>", got)
+	assert.Equal(t, "#main", capturedSelector)
+	assert.True(t, maxBytesSeen)
+	assert.Equal(t, float64(2048), capturedMaxBytes)
+	assert.True(t, maxCharsSeen)
+	assert.Equal(t, float64(100), capturedMaxChars)
+
+	// Plain GetHTML must NOT send maxBytes so the daemon applies its safe
+	// default (the field should be absent from the wire request).
+	maxBytesSeen = false
+	_, err = c.GetHTML(ctx, "body")
+	require.NoError(t, err)
+	assert.False(t, maxBytesSeen, "GetHTML without options should not forward maxBytes")
+}
+
 func TestConnectRequiresRunningDaemon(t *testing.T) {
 	oldCheck := checkDaemonRunning
 	checkDaemonRunning = func(string, string, string) bool { return false }
@@ -403,6 +448,9 @@ func TestDirectClientMethods(t *testing.T) {
 	f.queue("Runtime.evaluate", clientRuntimeResult(map[string]any{"ok": true}))
 	f.queue("Runtime.evaluate", clientRuntimeResult("Text"))
 	f.queue("Runtime.evaluate", clientRuntimeResult("<html></html>"))
+	f.queue("Runtime.evaluate", clientRuntimeResult(strings.Repeat("a", protocol.DefaultHTMLMaxBytes+500)))
+	f.queue("Runtime.evaluate", clientRuntimeResult(strings.Repeat("b", 1000)))
+	f.queue("Runtime.evaluate", clientRuntimeResult(strings.Repeat("c", 1000)))
 	f.queue("Runtime.evaluate", clientRuntimeResult("Value"))
 	f.queue("Runtime.evaluate", clientRuntimeResult("Attr"))
 	f.queue("Runtime.evaluate", clientRuntimeResult(true))
@@ -449,6 +497,19 @@ func TestDirectClientMethods(t *testing.T) {
 	html, err := c.GetHTML(ctx, "")
 	require.NoError(t, err)
 	assert.Equal(t, "<html></html>", html)
+	// Default cap kicks in for oversized HTML; explicit MaxBytes: 0 returns
+	// the full document; a custom cap truncates with a notice.
+	htmlTrunc, err := c.GetHTMLWithOptions(ctx, "", nil)
+	require.NoError(t, err)
+	assert.LessOrEqual(t, len(htmlTrunc), protocol.DefaultHTMLMaxBytes)
+	assert.Contains(t, htmlTrunc, "[truncated:")
+	htmlFull, err := c.GetHTMLWithOptions(ctx, "", &protocol.HTMLOptions{MaxBytes: 0})
+	require.NoError(t, err)
+	assert.Equal(t, strings.Repeat("b", 1000), htmlFull)
+	htmlCap, err := c.GetHTMLWithOptions(ctx, "", &protocol.HTMLOptions{MaxBytes: 200})
+	require.NoError(t, err)
+	assert.LessOrEqual(t, len(htmlCap), 200)
+	assert.Contains(t, htmlCap, "[truncated: 1000 bytes total")
 	inputValue, err := c.GetValue(ctx, "input")
 	require.NoError(t, err)
 	assert.Equal(t, "Value", inputValue)

@@ -127,6 +127,19 @@ Test files use `_test.go` suffix. Use `github.com/stretchr/testify` for assertio
 3. Add MCP tool in `pkg/mcp/mcp.go` if exposing to AI agents
 4. Update protocol types in `pkg/protocol/types.go` if needed
 
+### Output size limits (do not regress)
+
+- `GetHTML` / `get_html` truncate to `protocol.DefaultHTMLMaxBytes` (50 KB)
+  by default via `truncateHTML`. Any new path returning arbitrary page HTML
+  must funnel through `GetHTMLWithOptions` so it inherits the cap. Opt-out is
+  `&protocol.HTMLOptions{MaxBytes: 0}` (explicit 0 on a non-nil opts).
+  The result length is a hard `<= maxBytes` guarantee even when the notice
+  itself is larger than the cap (falls back to `[truncated]`, then no notice).
+- `Snapshot(interactive=true)` never returns `""`; when the interactive filter
+  strips everything it returns a marker string. Contenteditable editors are
+  detected via the AX `editable` property and surfaced as `editor` nodes. Keep
+  `interactiveRoles` as the single shared map (filter + ref IDs).
+
 ### Adding Browser Support
 
 1. Add browser type constant in `internal/chrome/launcher.go`

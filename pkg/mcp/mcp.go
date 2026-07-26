@@ -205,7 +205,7 @@ func (s *Server) handleListTools(id any) {
 		},
 		{
 			"name":        "vibe_browser_snapshot",
-			"description": "Capture an accessibility tree snapshot of the page",
+			"description": "Capture an accessibility tree snapshot of the page. With interactive=true, contenteditable editors (e.g. ProseMirror) are surfaced as 'editor' nodes; if no interactive elements are found a marker is returned instead of an empty string.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -422,13 +422,17 @@ func (s *Server) handleListTools(id any) {
 		},
 		{
 			"name":        "vibe_browser_get_html",
-			"description": "Get the HTML content of an element or page",
+			"description": "Get the HTML content of an element or page. The result is capped to 50 KB by default to avoid blowing up downstream LLM context; pass maxBytes=0 for the full document.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"selector": map[string]any{
 						"type":        "string",
 						"description": "CSS selector (optional, defaults to full page)",
+					},
+					"maxBytes": map[string]any{
+						"type":        "integer",
+						"description": "Max bytes to return (default 51200). Truncated results append a notice. Use 0 to return the full document untruncated.",
 					},
 				},
 			},

@@ -114,6 +114,9 @@ func (f *fakeBrowser) GetText(ctx context.Context, selector string) (string, err
 func (f *fakeBrowser) GetHTML(ctx context.Context, selector string) (string, error) {
 	return f.html, f.record("GetHTML", selector)
 }
+func (f *fakeBrowser) GetHTMLWithOptions(ctx context.Context, selector string, opts *protocol.HTMLOptions) (string, error) {
+	return f.html, f.record("GetHTMLWithOptions", selector, opts)
+}
 func (f *fakeBrowser) GetValue(ctx context.Context, selector string) (string, error) {
 	return f.value, f.record("GetValue", selector)
 }
@@ -230,7 +233,7 @@ func TestExecuteCommandDispatch(t *testing.T) {
 		{"select", "select", map[string]any{"selector": "#a", "value": "x"}, "Select"},
 		{"eval", "eval", map[string]any{"expression": "1"}, "Eval"},
 		{"get_text", "get_text", map[string]any{"selector": "#a"}, "GetText"},
-		{"get_html", "get_html", map[string]any{"selector": "#a"}, "GetHTML"},
+		{"get_html", "get_html", map[string]any{"selector": "#a"}, "GetHTMLWithOptions"},
 		{"get_value", "get_value", map[string]any{"selector": "#a"}, "GetValue"},
 		{"get_attr", "get_attr", map[string]any{"selector": "#a", "attr": "href"}, "GetAttr"},
 		{"is_visible", "is_visible", map[string]any{"selector": "#a"}, "IsVisible"},
@@ -262,6 +265,63 @@ func TestExecuteCommandDispatch(t *testing.T) {
 			require.True(t, resp.Success, resp.Error)
 			require.Greater(t, len(f.calls), start)
 			assert.Equal(t, tc.call, f.calls[len(f.calls)-1].name)
+		})
+	}
+}
+
+func TestExecuteCommandGetHTMLForwardsHTMLOptions(t *testing.T) {
+	tcs := []struct {
+		name     string
+		req      map[string]any
+		optsSet  bool // whether a non-nil HTMLOptions is expected
+		maxBytes int
+		maxChars int
+	}{
+		{
+			name:    "no options applies safe default (nil opts)",
+			req:     map[string]any{"selector": "#a"},
+			optsSet: false,
+		},
+		{
+			name:     "explicit maxBytes 0 means unlimited (non-nil opts)",
+			req:      map[string]any{"selector": "#a", "maxBytes": float64(0)},
+			optsSet:  true,
+			maxBytes: 0,
+		},
+		{
+			name:     "positive maxBytes is forwarded",
+			req:      map[string]any{"selector": "#a", "maxBytes": float64(2048)},
+			optsSet:  true,
+			maxBytes: 2048,
+		},
+		{
+			name:     "maxChars forwarded alongside maxBytes",
+			req:      map[string]any{"selector": "#a", "maxBytes": float64(100), "maxChars": float64(10)},
+			optsSet:  true,
+			maxBytes: 100,
+			maxChars: 10,
+		},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeBrowser{html: "<x></x>"}
+			s := testServer(f)
+			resp := s.executeCommand(context.Background(), "get_html", tc.req)
+			require.True(t, resp.Success, resp.Error)
+			require.NotEmpty(t, f.calls)
+			call := f.calls[len(f.calls)-1]
+			assert.Equal(t, "GetHTMLWithOptions", call.name)
+			require.Len(t, call.args, 2)
+			opts, ok := call.args[1].(*protocol.HTMLOptions)
+			if tc.optsSet {
+				require.True(t, ok, "expected *HTMLOptions, got %T", call.args[1])
+				assert.Equal(t, tc.maxBytes, opts.MaxBytes)
+				assert.Equal(t, tc.maxChars, opts.MaxChars)
+			} else {
+				// Safe default: daemon passes nil so the browser applies
+				// DefaultHTMLMaxBytes.
+				assert.Nil(t, call.args[1])
+			}
 		})
 	}
 }

@@ -20,6 +20,30 @@ vibe-browser snapshot --interactive
 
 Shows only interactive elements (buttons, inputs, links, etc.). This is the preferred mode for AI agents as it reduces noise.
 
+**Contenteditable editors**: rich-text editors built on `contenteditable`
+(ProseMirror, Quill, TipTap, …) usually expose a non-interactive role like
+`generic` in the accessibility tree. vibe-browser detects the AX `editable`
+property and surfaces such containers as an `editor` role with an
+`[editable:richtext|plaintext]` marker and a reference ID, so agents can target
+them:
+
+```
+[3] editor  [editable:richtext]
+```
+
+**Empty interactive result**: if the page has no interactive elements at all
+(for example a fully static page, or a page whose only interactive surface is
+something the filter does not recognize), the command does NOT return an empty
+string. It prints a marker so agents don't mistake it for a blank page:
+
+```
+(no interactive elements found; page has 4 top-level nodes, retry without interactive=true)
+```
+
+When you see this, retry with `vibe-browser snapshot` (no `--interactive`) to
+inspect the full structure rather than falling back to `get html "body"`,
+which can return hundreds of KB of HTML.
+
 ### Compact Snapshot
 
 ```bash

@@ -83,6 +83,23 @@ func TestLaunchOptions(t *testing.T) {
 	assert.Equal(t, 1080, decoded.ViewportHeight)
 }
 
+func TestHTMLOptionsSerialization(t *testing.T) {
+	opts := HTMLOptions{MaxBytes: 8192, MaxChars: 1000}
+
+	data, err := json.Marshal(opts)
+	require.NoError(t, err)
+
+	var decoded HTMLOptions
+	require.NoError(t, json.Unmarshal(data, &decoded))
+
+	assert.Equal(t, 8192, decoded.MaxBytes)
+	assert.Equal(t, 1000, decoded.MaxChars)
+}
+
+func TestDefaultHTMLMaxBytesValue(t *testing.T) {
+	assert.Equal(t, 50*1024, DefaultHTMLMaxBytes)
+}
+
 func TestCookieSerialization(t *testing.T) {
 	cookie := Cookie{
 		Name:     "session",

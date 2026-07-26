@@ -65,6 +65,31 @@ type SnapshotOptions struct {
 	URLs        bool   `json:"urls,omitempty"`
 }
 
+// DefaultHTMLMaxBytes is the soft cap applied to GetHTML results when no
+// explicit MaxBytes is requested. It prevents unbounded HTML (which on real
+// SPA pages can reach hundreds of KB or megabytes) from blowing up downstream
+// consumers such as LLM context windows.
+const DefaultHTMLMaxBytes = 50 * 1024
+
+// HTMLOptions configures GetHTML output. It is the size-control counterpart
+// to SnapshotOptions.
+//
+// Truncation semantics:
+//   - When GetHTML is called without options (or GetHTMLWithOptions is called
+//     with a nil opts), MaxBytes defaults to DefaultHTMLMaxBytes (50 KB).
+//   - A non-nil opts with MaxBytes == 0 disables byte truncation entirely
+//     ("return everything"). Use this when the caller genuinely needs the
+//     full document.
+//   - A non-nil opts with MaxBytes > 0 truncates the result to that many bytes
+//     (rune-aligned) and appends a trailing notice such as
+//     "[truncated: 868023 bytes total, use a narrower selector or GetText]".
+//   - MaxChars, when > 0, additionally truncates by character count. A value
+//     of 0 means no character limit.
+type HTMLOptions struct {
+	MaxBytes int `json:"maxBytes,omitempty"`
+	MaxChars int `json:"maxChars,omitempty"`
+}
+
 // WaitOptions configure wait actions.
 type WaitOptions struct {
 	Timeout   int    `json:"timeout,omitempty"` // milliseconds

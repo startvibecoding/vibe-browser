@@ -54,6 +54,13 @@ vibe-browser screenshot --output page.png
 vibe-browser snapshot --interactive
 ```
 
+With `--interactive`, contenteditable rich-text editors (ProseMirror, Quill,
+…) are surfaced as `editor` nodes with an `[editable:…]` marker. If the page
+has no interactive elements, the command prints `(no interactive elements
+found; page has N top-level nodes, retry without interactive=true)` instead
+of an empty string — retry without `--interactive` rather than dumping
+`get html "body"`.
+
 ## CLI Usage
 
 ### Browser Discovery
@@ -99,12 +106,20 @@ vibe-browser scroll --x 0 --y 500
 
 ```bash
 vibe-browser get text "p.content"
-vibe-browser get html "div.container"
+vibe-browser get html "div.container"                  # capped at 50 KB by default
+vibe-browser get html "div.container" --max-bytes 0   # full HTML, no truncation
+vibe-browser get html "div.container" --max-bytes 10240 # cap at 10 KB
 vibe-browser get value "input"
 vibe-browser get attr "a" href
 vibe-browser get url
 vibe-browser get title
 ```
+
+> `get html` is truncated to 50 KB by default with a `[truncated: N bytes
+> total, ...]` notice to keep large pages from blowing up downstream context.
+Use `--max-bytes 0` for the full document or `--max-bytes <n>` for a custom
+> cap. Prefer `get text` or a narrower selector when you only need part of
+> the page.
 
 ### State Checking
 
@@ -234,6 +249,18 @@ func main() {
     }
     os.WriteFile("screenshot.png", screenshot, 0644)
 }
+```
+
+By default `GetHTML` returns at most 50 KB of HTML (with a truncation notice)
+so large pages cannot blow up your context. Use `GetHTMLWithOptions` to opt out
+or set a custom cap:
+
+```go
+// Full document, no truncation.
+html, _ := c.GetHTMLWithOptions(ctx, "", &protocol.HTMLOptions{MaxBytes: 0})
+
+// Custom 10 KB cap.
+html, _ = c.GetHTMLWithOptions(ctx, "div.main", &protocol.HTMLOptions{MaxBytes: 10240})
 ```
 
 ### With Browser Launch

@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/startvibecoding/vibe-browser/pkg/cdp"
 	"github.com/startvibecoding/vibe-browser/pkg/protocol"
@@ -729,7 +730,20 @@ func (b *Browser) GetText(ctx context.Context, selector string) (string, error) 
 }
 
 // GetHTML returns the HTML content of an element or the whole page.
+//
+// To protect downstream consumers (e.g. LLM context windows) from unbounded
+// output, the result is truncated to protocol.DefaultHTMLMaxBytes (50 KB)
+// when it exceeds that size, with a trailing notice. Use GetHTMLWithOptions
+// to opt out (MaxBytes == 0) or set a custom cap.
 func (b *Browser) GetHTML(ctx context.Context, selector string) (string, error) {
+	return b.GetHTMLWithOptions(ctx, selector, nil)
+}
+
+// GetHTMLWithOptions returns the HTML content of an element or the whole
+// page with explicit size control. See protocol.HTMLOptions for the
+// truncation rules: a nil opts applies the 50 KB default, while a non-nil
+// opts with MaxBytes == 0 returns the full document untruncated.
+func (b *Browser) GetHTMLWithOptions(ctx context.Context, selector string, opts *protocol.HTMLOptions) (string, error) {
 	expr := "document.documentElement.outerHTML"
 	if selector != "" {
 		expr = fmt.Sprintf(`
@@ -745,7 +759,92 @@ func (b *Browser) GetHTML(ctx context.Context, selector string) (string, error) 
 	if err != nil {
 		return "", err
 	}
-	return resultString(result), nil
+	html := resultString(result)
+	return truncateHTML(html, opts), nil
+}
+
+// truncateHTML applies the byte/character caps described by opts. A nil opts
+// applies the protocol.DefaultHTMLMaxBytes default. When truncation occurs, a
+// human-readable notice is appended so callers can tell the result was cut
+// and learn how to narrow the query.
+func truncateHTML(html string, opts *protocol.HTMLOptions) string {
+	maxBytes := protocol.DefaultHTMLMaxBytes
+	maxChars := 0
+	if opts != nil {
+		// A non-nil opts with MaxBytes == 0 explicitly disables byte truncation
+		// ("return everything"). A positive value caps the byte count.
+		if opts.MaxBytes != 0 {
+			maxBytes = opts.MaxBytes
+		}
+		maxChars = opts.MaxChars
+	}
+
+	total := len(html)
+	totalChars := utf8.RuneCountInString(html)
+
+	charCut := maxChars > 0 && totalChars > maxChars
+	byteCut := maxBytes > 0 && total > maxBytes
+	if !charCut && !byteCut {
+		return html
+	}
+
+	notice := fmt.Sprintf("[truncated: %d bytes total, %d chars total, use a narrower selector or GetText]", total, totalChars)
+
+	prefix := html
+	if charCut {
+		runes := []rune(html)
+		if len(runes) > maxChars {
+			prefix = string(runes[:maxChars])
+		}
+	}
+
+	// Character-only truncation (no byte cap): the notice is metadata and is
+	// appended on top of the char-capped content.
+	if !byteCut {
+		return prefix + notice
+	}
+
+	// Byte cap is active. Honor maxBytes as a hard limit on the FULL result
+	// (content + notice), so callers can rely on len(result) <= maxBytes. When
+	// the cap is large enough we keep the full notice; when it is too small we
+	// fall back to a short marker, and if even that does not fit we drop the
+	// notice entirely and return rune-aligned content.
+	const shortNotice = "[truncated]"
+	switch {
+	case maxBytes >= len(prefix)+len(notice):
+		// Both the (possibly char-capped) content and the full notice fit.
+		return prefix + notice
+	case maxBytes >= len(notice):
+		// Trim content to make room for the full notice.
+		return runeAlignedPrefix(prefix, maxBytes-len(notice)) + notice
+	case maxBytes >= len(shortNotice):
+		// Cap is smaller than the full notice but can hold the short marker.
+		return runeAlignedPrefix(prefix, maxBytes-len(shortNotice)) + shortNotice
+	default:
+		// Cap is too small for any notice; return rune-aligned content only.
+		return runeAlignedPrefix(prefix, maxBytes)
+	}
+}
+
+// runeAlignedPrefix returns the longest prefix of s whose byte length is <= n,
+// advanced by whole runes so the result is always valid UTF-8 (never splits a
+// multi-byte character or leaves a dangling lead byte).
+func runeAlignedPrefix(s string, n int) string {
+	if n < 0 {
+		n = 0
+	}
+	if len(s) <= n {
+		return s
+	}
+	end := 0
+	for {
+		_, size := utf8.DecodeRuneInString(s[end:])
+		if size == 0 || end+size > n {
+			break
+		}
+		end += size
+	}
+	return s[:end]
 }
 
 // GetValue returns the value of an input element.
@@ -945,6 +1044,50 @@ type AXProperty struct {
 	Value AXValue `json:"value"`
 }
 
+// interactiveRoles is the single source of truth for which AX roles count as
+// interactive when filtering or assigning reference IDs. Previously two
+// separate maps existed (one for filtering, one for ref assignment) and they
+// diverged: slider/spinbutton/searchbox were filtered in as interactive but
+// never received a ref ID. Keeping one map fixes that inconsistency.
+var interactiveRoles = map[string]bool{
+	"button": true, "link": true, "textbox": true, "checkbox": true,
+	"radio": true, "combobox": true, "listbox": true, "menuitem": true,
+	"switch": true, "tab": true, "slider": true, "spinbutton": true,
+	"searchbox": true,
+}
+
+// editableState returns a non-empty string when the AX node is contenteditable
+// (e.g. "plaintext" or "richtext", as exposed by Chrome's accessibility tree
+// via the "editable" property). Rich-text editors such as ProseMirror render
+// their editable container with a generic/section role instead of "textbox",
+// so without this check they are invisible to the interactive snapshot and
+// agents wrongly conclude the page has nothing to operate on.
+func editableState(node *AXNode) string {
+	for _, prop := range node.Properties {
+		if prop.Name != "editable" {
+			continue
+		}
+		switch v := prop.Value.Value.(type) {
+		case string:
+			if v != "" && v != "false" {
+				return v
+			}
+		case bool:
+			if v {
+				return "editable"
+			}
+		}
+	}
+	return ""
+}
+
+// isInteractiveNode reports whether a node should be surfaced (and given a
+// reference ID) in an interactive snapshot: a standard interactive role, or a
+// contenteditable element detected via its "editable" property.
+func isInteractiveNode(node *AXNode, role string) bool {
+	return interactiveRoles[role] || editableState(node) != ""
+}
+
 // formatAXTree formats the accessibility tree into a readable string.
 func formatAXTree(nodes []AXNode, opts *protocol.SnapshotOptions) string {
 	if len(nodes) == 0 {
@@ -955,6 +1098,8 @@ func formatAXTree(nodes []AXNode, opts *protocol.SnapshotOptions) string {
 	for i := range nodes {
 		nodeMap[nodes[i].NodeID] = &nodes[i]
 	}
+
+	interactive := opts != nil && opts.Interactive
 
 	var sb strings.Builder
 	refCounter := 0
@@ -976,43 +1121,40 @@ func formatAXTree(nodes []AXNode, opts *protocol.SnapshotOptions) string {
 			name = fmt.Sprint(node.Name.Value)
 		}
 
-		// Skip if interactive-only mode and not interactive
-		if opts != nil && opts.Interactive {
-			interactiveRoles := map[string]bool{
-				"button": true, "link": true, "textbox": true, "checkbox": true,
-				"radio": true, "combobox": true, "listbox": true, "menuitem": true,
-				"switch": true, "tab": true, "slider": true, "spinbutton": true,
-				"searchbox": true,
+		interactiveNode := isInteractiveNode(node, role)
+
+		// In interactive-only mode, skip non-interactive nodes but still
+		// descend so their interactive descendants are surfaced.
+		if interactive && !interactiveNode {
+			for _, childID := range node.ChildIDs {
+				walk(childID, depth)
 			}
-			if !interactiveRoles[role] {
-				// Still walk children
-				for _, childID := range node.ChildIDs {
-					walk(childID, depth)
-				}
-				return
-			}
+			return
 		}
 
 		indent := strings.Repeat("  ", depth)
 
-		// Generate ref ID for interactive elements
+		// Reference IDs make interactive elements targetable by agents.
 		refID := ""
-		interactiveRoles := map[string]bool{
-			"button": true, "link": true, "textbox": true, "checkbox": true,
-			"radio": true, "combobox": true, "listbox": true, "menuitem": true,
-			"switch": true, "tab": true,
-		}
-		if interactiveRoles[role] {
+		if interactiveNode {
 			refCounter++
 			refID = fmt.Sprintf("[%d]", refCounter)
 		}
 
-		// Format the line
+		// Contenteditable containers (ProseMirror, Quill, ...) usually have a
+		// non-interactive role such as "generic" or "section". Surface them as
+		// an explicit "editor" role so agents know this is a rich text input.
+		displayRole := role
+		editable := editableState(node)
+		if editable != "" && !interactiveRoles[role] {
+			displayRole = "editor"
+		}
+
 		line := indent
 		if refID != "" {
 			line += refID + " "
 		}
-		line += role
+		line += displayRole
 		if name != "" {
 			line += " " + name
 		}
@@ -1034,6 +1176,9 @@ func formatAXTree(nodes []AXNode, opts *protocol.SnapshotOptions) string {
 				}
 			}
 		}
+		if editable != "" {
+			line += " [editable:" + editable + "]"
+		}
 
 		sb.WriteString(line + "\n")
 
@@ -1051,10 +1196,28 @@ func formatAXTree(nodes []AXNode, opts *protocol.SnapshotOptions) string {
 		}
 	}
 
+	var roots []string
 	for _, node := range nodes {
 		if !childSet[node.NodeID] {
-			walk(node.NodeID, 0)
+			roots = append(roots, node.NodeID)
 		}
+	}
+	for _, rootID := range roots {
+		walk(rootID, 0)
+	}
+
+	// In interactive mode, filtering can strip every node (e.g. a page whose
+	// only interactive surface is a contenteditable editor that Chrome reports
+	// with a non-standard role, or a fully static page). Returning an empty
+	// string makes agents think the page is blank and fall back to heavy
+	// probes like GetHTML("body"), which is exactly the failure mode we want to
+	// avoid. Surface an explicit marker instead.
+	if interactive && sb.Len() == 0 {
+		rootCount := len(roots)
+		if rootCount == 0 {
+			rootCount = len(nodes)
+		}
+		return fmt.Sprintf("(no interactive elements found; page has %d top-level nodes, retry without interactive=true)", rootCount)
 	}
 
 	return sb.String()

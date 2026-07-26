@@ -130,16 +130,30 @@ URL: https://example.com/login
   [6] link "Forgot password?"
 ```
 
+With `--interactive`, contenteditable rich-text editors (ProseMirror, Quill,
+…) are surfaced as `editor` nodes with an `[editable:…]` marker. If the page
+has no interactive elements, the command prints `(no interactive elements
+found; page has N top-level nodes, retry without interactive=true)` instead of
+an empty string — retry without `--interactive` rather than dumping
+`get html "body"`.
+
 For reading content:
 
 ```bash
 vibe-browser get text "h1"
-vibe-browser get html "div.content"
+vibe-browser get html "div.content"                  # capped at 50 KB by default
+vibe-browser get html "div.content" --max-bytes 0    # full HTML, no truncation
+vibe-browser get html "div.content" --max-bytes 10240 # cap at 10 KB
 vibe-browser get attr "a" href
 vibe-browser get value "input"
 vibe-browser get url
 vibe-browser get title
 ```
+
+> **`get html` size cap**: by default the result is truncated to 50 KB with a
+> `[truncated: N bytes total, ...]` notice to avoid blowing up your context
+> window on large SPA pages. Pass `--max-bytes 0` for the full document, or
+> use `get text` / a narrower selector when you only need part of the page.
 
 ## Interacting
 

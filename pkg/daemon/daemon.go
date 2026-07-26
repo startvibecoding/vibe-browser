@@ -65,6 +65,7 @@ type browserSession interface {
 	Eval(context.Context, string) (any, error)
 	GetText(context.Context, string) (string, error)
 	GetHTML(context.Context, string) (string, error)
+	GetHTMLWithOptions(context.Context, string, *protocol.HTMLOptions) (string, error)
 	GetValue(context.Context, string) (string, error)
 	GetAttr(context.Context, string, string) (string, error)
 	IsVisible(context.Context, string) (bool, error)
@@ -517,7 +518,23 @@ func (s *Server) executeCommand(ctx context.Context, action string, req map[stri
 
 	case "get_html":
 		selector, _ := req["selector"].(string)
-		html, err := s.browser.GetHTML(ctx, selector)
+		var htmlOpts *protocol.HTMLOptions
+		// Distinguish "field absent" (apply safe default) from "field present
+		// and zero" (caller explicitly wants the full document). A present
+		// maxBytes of 0 means unlimited; a positive value caps the byte count.
+		if maxBytes, ok := req["maxBytes"].(float64); ok {
+			if htmlOpts == nil {
+				htmlOpts = &protocol.HTMLOptions{}
+			}
+			htmlOpts.MaxBytes = int(maxBytes)
+		}
+		if maxChars, ok := req["maxChars"].(float64); ok {
+			if htmlOpts == nil {
+				htmlOpts = &protocol.HTMLOptions{}
+			}
+			htmlOpts.MaxChars = int(maxChars)
+		}
+		html, err := s.browser.GetHTMLWithOptions(ctx, selector, htmlOpts)
 		if err != nil {
 			return protocol.Response{Success: false, Error: err.Error()}
 		}
