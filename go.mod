@@ -1,6 +1,6 @@
 module github.com/startvibecoding/vibe-browser
 
-go 1.22
+go 1.26.1
 
 require (
 	github.com/gorilla/websocket v1.5.3

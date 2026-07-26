@@ -1,11 +1,19 @@
 {
   "name": "@startvibecoding/vibe-browser-linux-musl-arm64",
-  "version": "0.1.3",
+  "version": "0.1.5",
   "description": "vibe-browser native binary for linux-arm64 (musl static)",
-  "os": ["linux"],
-  "cpu": ["arm64"],
-  "libc": ["musl"],
-  "files": ["bin/"],
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "libc": [
+    "musl"
+  ],
+  "files": [
+    "bin/"
+  ],
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
