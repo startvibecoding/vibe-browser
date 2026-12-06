@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/startvibecoding/vibe-browser/pkg/protocol"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -52,6 +53,7 @@ func TestRunHandlesJSONRPCMethods(t *testing.T) {
 func TestHandleToolCall(t *testing.T) {
 	var out bytes.Buffer
 	s := NewServer(nil, "test")
+	s.client = &fakeMCPClient{}
 	s.out = &out
 
 	s.handleToolCall(context.Background(), "missing-params", map[string]any{})
@@ -83,7 +85,7 @@ func TestHandleToolCall(t *testing.T) {
 	assertContentText(t, responses[3], "Navigated to https://example.com")
 	content := responses[4]["result"].(map[string]any)["content"].([]any)[0].(map[string]any)
 	assert.Equal(t, "image", content["type"])
-	assert.Equal(t, "dead", content["data"])
+	assert.Equal(t, "3q0=", content["data"])
 	assertContentText(t, responses[5], "{\n  \"ok\": true\n}")
 	assert.True(t, responses[6]["result"].(map[string]any)["isError"].(bool))
 	assertContentText(t, responses[6], "Error: boom")
@@ -108,6 +110,8 @@ func TestToolArguments(t *testing.T) {
 
 func TestHandlers(t *testing.T) {
 	s := NewServer(nil, "session-1")
+	fake := &fakeMCPClient{}
+	s.client = fake
 	ctx := context.Background()
 
 	cases := []struct {
@@ -116,12 +120,12 @@ func TestHandlers(t *testing.T) {
 		args string
 		want any
 	}{
-		{"open", s.handleOpen, `{}`, "Browser opened. Use vibe_browser_navigate to go to a URL."},
+		{"open", s.handleOpen, `{}`, "Browser opened"},
 		{"navigate", s.handleNavigate, `{"url":"https://example.com"}`, "Navigated to https://example.com"},
 		{"back", s.handleBack, `{}`, "Navigated back"},
 		{"forward", s.handleForward, `{}`, "Navigated forward"},
 		{"reload", s.handleReload, `{}`, "Page reloaded"},
-		{"snapshot", s.handleSnapshot, `{}`, "Snapshot captured"},
+		{"snapshot", s.handleSnapshot, `{}`, "snapshot"},
 		{"click", s.handleClick, `{"selector":"#a"}`, "Clicked #a"},
 		{"dblclick", s.handleDoubleClick, `{"selector":"#a"}`, "Double-clicked #a"},
 		{"fill", s.handleFill, `{"selector":"#a","value":"x"}`, `Filled #a with "x"`},
@@ -133,17 +137,17 @@ func TestHandlers(t *testing.T) {
 		{"check", s.handleCheck, `{"selector":"#a"}`, "Checked #a"},
 		{"uncheck", s.handleUncheck, `{"selector":"#a"}`, "Unchecked #a"},
 		{"select", s.handleSelect, `{"selector":"#a","value":"x"}`, `Selected "x" in #a`},
-		{"screenshot", s.handleScreenshot, `{}`, "Screenshot captured"},
-		{"get_text", s.handleGetText, `{"selector":"#a"}`, "Text from #a"},
-		{"get_html", s.handleGetHTML, `{}`, "HTML content"},
-		{"get_value", s.handleGetValue, `{"selector":"#a"}`, "Value from #a"},
-		{"get_attr", s.handleGetAttr, `{"selector":"#a","attr":"href"}`, "Attribute href from #a"},
-		{"get_url", s.handleGetURL, `{}`, "about:blank"},
-		{"get_title", s.handleGetTitle, `{}`, ""},
-		{"is_visible", s.handleIsVisible, `{}`, true},
-		{"is_enabled", s.handleIsEnabled, `{}`, true},
-		{"is_checked", s.handleIsChecked, `{}`, false},
-		{"eval", s.handleEval, `{"expression":"1"}`, "Evaluated: 1"},
+		{"screenshot", s.handleScreenshot, `{}`, []byte("png")},
+		{"get_text", s.handleGetText, `{"selector":"#a"}`, "text"},
+		{"get_html", s.handleGetHTML, `{}`, "<html></html>"},
+		{"get_value", s.handleGetValue, `{"selector":"#a"}`, "value"},
+		{"get_attr", s.handleGetAttr, `{"selector":"#a","attr":"href"}`, "/next"},
+		{"get_url", s.handleGetURL, `{}`, "https://example.com"},
+		{"get_title", s.handleGetTitle, `{}`, "Example"},
+		{"is_visible", s.handleIsVisible, `{"selector":"#a"}`, true},
+		{"is_enabled", s.handleIsEnabled, `{"selector":"#a"}`, false},
+		{"is_checked", s.handleIsChecked, `{"selector":"#a"}`, true},
+		{"eval", s.handleEval, `{"expression":"1"}`, 42},
 		{"wait_ms", s.handleWaitMS, `{"ms":5}`, "Waited 5 ms"},
 		{"wait_for_selector", s.handleWaitForSelector, `{"selector":"#a"}`, "Found #a"},
 		{"wait_for_text", s.handleWaitForText, `{"text":"ready"}`, `Found text "ready"`},
@@ -155,7 +159,7 @@ func TestHandlers(t *testing.T) {
 		{"set_headers", s.handleSetHeaders, `{}`, "Headers set"},
 		{"cookies_clear", s.handleCookiesClear, `{}`, "Cookies cleared"},
 		{"cookies_set", s.handleCookiesSet, `{"name":"sid","value":"1"}`, "Cookie sid set"},
-		{"tab_new", s.handleTabNew, `{"url":"about:blank"}`, "New tab opened with URL about:blank"},
+		{"tab_new", s.handleTabNew, `{"url":"about:blank"}`, map[string]string{"targetId": "target-1"}},
 		{"tab_close", s.handleTabClose, `{"targetId":"target-1"}`, "Tab target-1 closed"},
 		{"close", s.handleClose, `{}`, "Browser closed"},
 	}
@@ -168,13 +172,35 @@ func TestHandlers(t *testing.T) {
 		})
 	}
 
+	s.client = fake
 	cookies, err := s.handleCookiesGet(ctx, nil)
 	require.NoError(t, err)
-	assert.Equal(t, []any{}, cookies)
+	assert.Equal(t, []protocol.Cookie{{Name: "sid", Value: "1"}}, cookies)
 
 	session, err := s.handleSession(ctx, nil)
 	require.NoError(t, err)
-	assert.Equal(t, map[string]any{"session": "session-1", "status": "active"}, session)
+	assert.Equal(t, map[string]any{"session": "session-1", "status": "configured"}, session)
+}
+
+func TestHandlersPropagateClientErrors(t *testing.T) {
+	s := NewServer(nil, "test")
+	s.client = &fakeMCPClient{err: errors.New("boom")}
+	_, err := s.handleNavigate(context.Background(), json.RawMessage(`{"url":"https://example.com"}`))
+	require.EqualError(t, err, "boom")
+}
+
+func TestHandlersForwardOptions(t *testing.T) {
+	s := NewServer(nil, "test")
+	fake := &fakeMCPClient{}
+	s.client = fake
+	_, err := s.handleSnapshot(context.Background(), json.RawMessage(`{"interactive":true,"compact":true,"selector":"main","depth":2,"urls":true}`))
+	require.NoError(t, err)
+	assert.Equal(t, &protocol.SnapshotOptions{Interactive: true, Compact: true, Selector: "main", Depth: 2, URLs: true}, fake.snapshotOpts)
+
+	_, err = s.handleGetHTML(context.Background(), json.RawMessage(`{"selector":"main","maxBytes":0}`))
+	require.NoError(t, err)
+	require.NotNil(t, fake.htmlOpts)
+	assert.Equal(t, 0, fake.htmlOpts.MaxBytes)
 }
 
 func TestHandlersInvalidJSON(t *testing.T) {

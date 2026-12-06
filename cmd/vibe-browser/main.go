@@ -31,6 +31,7 @@ import (
 	"github.com/startvibecoding/vibe-browser/internal/chrome"
 	"github.com/startvibecoding/vibe-browser/pkg/browser"
 	"github.com/startvibecoding/vibe-browser/pkg/cdp"
+	"github.com/startvibecoding/vibe-browser/pkg/client"
 	"github.com/startvibecoding/vibe-browser/pkg/daemon"
 	"github.com/startvibecoding/vibe-browser/pkg/mcp"
 	"github.com/startvibecoding/vibe-browser/pkg/protocol"
@@ -71,6 +72,7 @@ var (
 	connectCDPClient      = func(ctx context.Context, wsURL string, logger *slog.Logger) (closeCDPClient, error) {
 		return cdp.Connect(ctx, wsURL, logger)
 	}
+	connectDaemon      = client.Connect
 	currentBrowserType string
 	osExit             = os.Exit
 )
@@ -266,7 +268,7 @@ func run(ctx context.Context, argv []string) int {
 	case "cookies":
 		err = cmdCookies(ctx, cdpURL, session, headless, execPath, args)
 	case "daemon":
-		err = cmdDaemon(ctx, session, headless, execPath)
+		err = cmdDaemon(ctx, session, headless, execPath, currentBrowserType)
 	case "mcp":
 		err = cmdMCP(ctx, session)
 	case "close":
@@ -383,14 +385,23 @@ Examples:
 `)
 }
 
-// connectBrowserDefault connects to a browser via CDP URL or launches one.
-func connectBrowserDefault(ctx context.Context, cdpURL, session string, headless bool, execPath string, browserType ...string) (*browser.Browser, error) {
-	// If CDP URL is provided, connect directly
+// connectBrowserDefault prefers a daemon session so state persists across CLI
+// invocations. Direct CDP and auto-discovery remain available as fallbacks.
+func connectBrowserDefault(ctx context.Context, cdpURL, session string, headless bool, execPath string, browserType ...string) (*client.Client, error) {
 	if cdpURL != "" {
-		return connectToCDP(ctx, cdpURL, logger)
+		b, err := connectToCDP(ctx, cdpURL, logger)
+		if err != nil {
+			return nil, fmt.Errorf("connect to CDP: %w", err)
+		}
+		return client.NewFromBrowser(b), nil
 	}
 
-	// Try to auto-connect to a running browser
+	if c, err := connectDaemon(ctx, &client.Options{Session: session, Logger: logger}); err == nil {
+		return c, nil
+	}
+
+	// Try to auto-connect to a running browser for backwards-compatible direct
+	// mode when no daemon has been started.
 	wsURL, err := autoConnectCDP()
 	if err == nil {
 		logger.Info("auto-connected to browser", "url", wsURL)
@@ -398,12 +409,9 @@ func connectBrowserDefault(ctx context.Context, cdpURL, session string, headless
 		if err != nil {
 			return nil, err
 		}
-		// For auto-connected browsers, we don't have a process to kill
-		// The user started it themselves
-		return b, nil
+		return client.NewFromBrowser(b), nil
 	}
 
-	// Launch a new browser
 	bt := chrome.BrowserChrome
 	requestedBrowser := currentBrowserType
 	if len(browserType) > 0 && browserType[0] != "" {
@@ -424,16 +432,11 @@ func connectBrowserDefault(ctx context.Context, cdpURL, session string, headless
 
 	b, err := connectToCDP(ctx, proc.CDPURL, logger)
 	if err != nil {
-		proc.Kill() // Kill the process if we can't connect
+		proc.Kill()
 		return nil, err
 	}
-
-	// Set the process killer so the browser is killed when Close() is called
-	b.SetProcessKiller(func() {
-		proc.Kill()
-	})
-
-	return b, nil
+	b.SetProcessKiller(proc.Kill)
+	return client.NewFromBrowser(b), nil
 }
 
 // Command implementations
@@ -446,11 +449,11 @@ func cmdOpen(ctx context.Context, cdpURL, session string, headless bool, execPat
 	defer b.Close()
 
 	if len(args) > 0 {
-		if err := b.Navigate(ctx, args[0], nil); err != nil {
+		if err := b.Navigate(ctx, args[0]); err != nil {
 			return err
 		}
 	}
-	url, _ := b.GetURL(ctx)
+	url, _ := b.URL(ctx)
 	fmt.Println(url)
 	return nil
 }
@@ -465,10 +468,10 @@ func cmdNavigate(ctx context.Context, cdpURL, session string, headless bool, exe
 	}
 	defer b.Close()
 
-	if err := b.Navigate(ctx, args[0], nil); err != nil {
+	if err := b.Navigate(ctx, args[0]); err != nil {
 		return err
 	}
-	url, _ := b.GetURL(ctx)
+	url, _ := b.URL(ctx)
 	fmt.Println(url)
 	return nil
 }
@@ -480,10 +483,10 @@ func cmdBack(ctx context.Context, cdpURL, session string, headless bool, execPat
 	}
 	defer b.Close()
 
-	if err := b.GoBack(ctx); err != nil {
+	if err := b.Back(ctx); err != nil {
 		return err
 	}
-	url, _ := b.GetURL(ctx)
+	url, _ := b.URL(ctx)
 	fmt.Println(url)
 	return nil
 }
@@ -495,10 +498,10 @@ func cmdForward(ctx context.Context, cdpURL, session string, headless bool, exec
 	}
 	defer b.Close()
 
-	if err := b.GoForward(ctx); err != nil {
+	if err := b.Forward(ctx); err != nil {
 		return err
 	}
-	url, _ := b.GetURL(ctx)
+	url, _ := b.URL(ctx)
 	fmt.Println(url)
 	return nil
 }
@@ -521,7 +524,7 @@ func cmdClick(ctx context.Context, cdpURL, session string, headless bool, execPa
 		return err
 	}
 	defer b.Close()
-	return b.Click(ctx, args[0], nil)
+	return b.Click(ctx, args[0])
 }
 
 func cmdDoubleClick(ctx context.Context, cdpURL, session string, headless bool, execPath string, args []string) error {
@@ -542,7 +545,7 @@ func cmdClickAt(ctx context.Context, cdpURL, session string, headless bool, exec
 		return err
 	}
 	defer b.Close()
-	return b.ClickAt(ctx, x, y, nil)
+	return b.ClickAt(ctx, x, y)
 }
 
 func cmdDoubleClickAt(ctx context.Context, cdpURL, session string, headless bool, execPath string, x, y float64) error {
@@ -575,7 +578,7 @@ func cmdType(ctx context.Context, cdpURL, session string, headless bool, execPat
 		return err
 	}
 	defer b.Close()
-	return b.Type(ctx, args[0], args[1], delay)
+	return b.TypeWithDelay(ctx, args[0], args[1], delay)
 }
 
 func cmdPress(ctx context.Context, cdpURL, session string, headless bool, execPath string, args []string) error {
@@ -688,7 +691,7 @@ func cmdSnapshot(ctx context.Context, cdpURL, session string, headless bool, exe
 		Interactive: interactive,
 		Compact:     compact,
 	}
-	tree, err := b.Snapshot(ctx, opts)
+	tree, err := b.SnapshotWithOptions(ctx, opts)
 	if err != nil {
 		return err
 	}
@@ -707,7 +710,7 @@ func cmdScreenshot(ctx context.Context, cdpURL, session string, headless bool, e
 		Format:   format,
 		FullPage: fullPage,
 	}
-	data, err := b.Screenshot(ctx, opts)
+	data, err := b.ScreenshotWithOptions(ctx, opts)
 	if err != nil {
 		return err
 	}
@@ -776,14 +779,14 @@ func cmdGet(ctx context.Context, cdpURL, session string, headless bool, execPath
 		fmt.Println(val)
 
 	case "url":
-		url, err := b.GetURL(ctx)
+		url, err := b.URL(ctx)
 		if err != nil {
 			return err
 		}
 		fmt.Println(url)
 
 	case "title":
-		title, err := b.GetTitle(ctx)
+		title, err := b.Title(ctx)
 		if err != nil {
 			return err
 		}
@@ -886,19 +889,19 @@ func cmdWait(ctx context.Context, cdpURL, session string, headless bool, execPat
 		if len(args) < 2 {
 			return fmt.Errorf("usage: vibe-browser wait selector <selector>")
 		}
-		return b.WaitForSelector(ctx, args[1], 0)
+		return b.WaitForSelector(ctx, args[1])
 
 	case "text":
 		if len(args) < 2 {
 			return fmt.Errorf("usage: vibe-browser wait text <text>")
 		}
-		return b.WaitForText(ctx, args[1], 0)
+		return b.WaitForText(ctx, args[1])
 
 	case "url":
 		if len(args) < 2 {
 			return fmt.Errorf("usage: vibe-browser wait url <pattern>")
 		}
-		return b.WaitForURL(ctx, args[1], 0)
+		return b.WaitForURL(ctx, args[1])
 
 	default:
 		return fmt.Errorf("unknown wait subcommand: %s", subcmd)
@@ -919,7 +922,7 @@ func cmdSet(ctx context.Context, cdpURL, session string, headless bool, execPath
 	subcmd := args[0]
 	switch subcmd {
 	case "viewport":
-		return b.SetViewport(ctx, width, height, 1.0)
+		return b.SetViewport(ctx, width, height)
 
 	case "geolocation":
 		if len(args) < 3 {
@@ -968,7 +971,7 @@ func cmdCookies(ctx context.Context, cdpURL, session string, headless bool, exec
 	return nil
 }
 
-func cmdDaemon(ctx context.Context, session string, headless bool, execPath string) error {
+func cmdDaemon(ctx context.Context, session string, headless bool, execPath string, browserType string) error {
 	server, err := newDaemonServer(&daemon.Options{
 		Session:        session,
 		Version:        version,
@@ -983,6 +986,7 @@ func cmdDaemon(ctx context.Context, session string, headless bool, execPath stri
 	if err := server.Start(ctx, &protocol.LaunchOptions{
 		Headless:       headless,
 		ExecutablePath: execPath,
+		Browser:        protocol.BrowserType(browserType),
 	}); err != nil {
 		return err
 	}
@@ -1002,9 +1006,16 @@ func cmdMCP(ctx context.Context, session string) error {
 }
 
 func cmdClose(ctx context.Context, cdpURL, session string, headless bool, execPath string) error {
-	// If CDP URL is provided, close that specific browser
 	if cdpURL != "" {
 		return closeBrowser(ctx, cdpURL)
+	}
+
+	if c, err := connectDaemon(ctx, &client.Options{Session: session, Logger: logger}); err == nil {
+		if err := c.CloseSession(ctx); err != nil {
+			return fmt.Errorf("close daemon session: %w", err)
+		}
+		fmt.Println("Browser session closed")
+		return nil
 	}
 
 	// Try to find and close a running browser

@@ -519,6 +519,7 @@ func TestServerStartAcceptsCommandsAndShutdown(t *testing.T) {
 	}))
 	_, err = os.Stat(filepath.Join(dir, "sdk.pid"))
 	require.NoError(t, err)
+	require.ErrorContains(t, s.Start(context.Background(), nil), "already started")
 
 	client, server := net.Pipe()
 	listener.conns <- server
@@ -554,6 +555,8 @@ func TestServerStartErrors(t *testing.T) {
 		err = s.Start(context.Background(), nil)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "launch failed")
+		_, statErr := os.Stat(s.pidPath)
+		assert.True(t, os.IsNotExist(statErr))
 	})
 
 	t.Run("connect kills process", func(t *testing.T) {
@@ -595,6 +598,51 @@ func TestServerStartErrors(t *testing.T) {
 		assert.Contains(t, err.Error(), "listen failed")
 		assert.True(t, fake.closed)
 	})
+}
+
+func TestNewServerRejectsUnsafeSessionNames(t *testing.T) {
+	for _, session := range []string{"..", "../escape", `a\b`} {
+		_, err := NewServer(&Options{Session: session, SocketDir: t.TempDir()})
+		require.Error(t, err)
+	}
+}
+
+func TestShutdownIsConcurrentSafe(t *testing.T) {
+	s := testServer(&fakeBrowser{})
+	var wg sync.WaitGroup
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s.Shutdown()
+		}()
+	}
+	wg.Wait()
+	select {
+	case <-s.Done():
+	default:
+		t.Fatal("daemon did not shut down")
+	}
+}
+
+func TestStartRejectsLiveSocket(t *testing.T) {
+	dir := t.TempDir()
+	socketPath := filepath.Join(dir, "live.sock")
+	listener, err := net.Listen("unix", socketPath)
+	require.NoError(t, err)
+	defer listener.Close()
+
+	stubDaemonStartDeps(t, func(context.Context, chrome.LaunchOptions, *slog.Logger) (daemonChromeProcess, error) {
+		t.Fatal("launch should not be called for a live session")
+		return nil, nil
+	}, nil, nil)
+	s, err := NewServer(&Options{Session: "live", SocketDir: dir})
+	require.NoError(t, err)
+	err = s.Start(context.Background(), nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "already running")
+	_, err = os.Stat(socketPath)
+	require.NoError(t, err)
 }
 
 func TestGetSocketDirEnv(t *testing.T) {
@@ -683,6 +731,8 @@ func stubDaemonStartDeps(
 	oldLaunch := launchBrowser
 	oldConnect := connectBrowserCDP
 	oldListen := listenUnix
+	oldChmod := chmodSocket
+	chmodSocket = func(string, os.FileMode) error { return nil }
 	if launch != nil {
 		launchBrowser = launch
 	}
@@ -696,5 +746,6 @@ func stubDaemonStartDeps(
 		launchBrowser = oldLaunch
 		connectBrowserCDP = oldConnect
 		listenUnix = oldListen
+		chmodSocket = oldChmod
 	})
 }

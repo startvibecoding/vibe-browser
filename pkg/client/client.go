@@ -59,9 +59,13 @@ type Options struct {
 	// Browser type to launch (chrome, chromium, brave, edge, chrome-canary).
 	Browser protocol.BrowserType
 
-	// Headless mode for launched browsers (default true).
-	// Use Launch.Headless when you need to explicitly request a headed browser.
+	// Headless selects headless mode for launched browsers. It is retained for
+	// compatibility; use HeadlessMode when an explicit true/false choice is needed.
 	Headless bool
+
+	// HeadlessMode explicitly selects headless or headed mode. A non-nil value
+	// takes precedence over Headless and Launch.Headless.
+	HeadlessMode *bool
 
 	// ExecutablePath is the path to the Chrome executable.
 	ExecutablePath string
@@ -94,14 +98,21 @@ var (
 		var d net.Dialer
 		return d.DialContext(ctx, network, address)
 	}
-	checkDaemonRunning = isDaemonRunning
-	connectToCDP       = browser.ConnectToCDP
-	discoverCDPURL     = chrome.DiscoverCDPURL
-	launchChrome       = launchChromeDefault
+	checkDaemonRunning   = isDaemonRunning
+	connectToCDP         = browser.ConnectToCDP
+	discoverCDPURL       = chrome.DiscoverCDPURL
+	launchChrome         = launchChromeDefault
+	daemonRequestTimeout = 30 * time.Second
 )
 
 func launchChromeDefault(ctx context.Context, opts chrome.LaunchOptions, logger *slog.Logger) (chromeProcess, error) {
 	return chrome.Launch(ctx, opts, logger)
+}
+
+// NewFromBrowser wraps an already-connected browser for callers that need
+// the SDK's direct method surface.
+func NewFromBrowser(b *browser.Browser) *Client {
+	return &Client{browser: b}
 }
 
 // Open connects directly to a browser via CDP or launches one.
@@ -150,13 +161,20 @@ func Open(ctx context.Context, opts *Options) (*Client, error) {
 	// Launch a new browser
 	launchOpts := chrome.LaunchOptions{
 		Browser:        chrome.BrowserType(opts.Browser),
-		Headless:       opts.Headless,
+		Headless:       true,
 		ExecutablePath: opts.ExecutablePath,
+	}
+	if opts.HeadlessMode != nil {
+		launchOpts.Headless = *opts.HeadlessMode
+	} else if opts.Headless {
+		launchOpts.Headless = true
 	}
 
 	if opts.Launch != nil {
 		launchOpts.Browser = chrome.BrowserType(opts.Launch.Browser)
-		launchOpts.Headless = opts.Launch.Headless
+		if opts.HeadlessMode == nil && opts.Launch.Headless {
+			launchOpts.Headless = true
+		}
 		launchOpts.ExecutablePath = opts.Launch.ExecutablePath
 		launchOpts.Args = opts.Launch.Args
 		launchOpts.Proxy = opts.Launch.Proxy
@@ -172,10 +190,6 @@ func Open(ctx context.Context, opts *Options) (*Client, error) {
 	}
 	if launchOpts.Browser == "" && opts.Browser != "" {
 		launchOpts.Browser = chrome.BrowserType(opts.Browser)
-	}
-
-	if opts.Launch == nil && !launchOpts.Headless && !opts.Headless {
-		launchOpts.Headless = true // default to headless
 	}
 
 	proc, err := launchChrome(ctx, launchOpts, logger)
@@ -316,12 +330,17 @@ func (c *Client) Fill(ctx context.Context, selector string, value string) error 
 	return c.browser.Fill(ctx, selector, value)
 }
 
-// Type types text into an element.
+// Type types text into an element using the default per-character delay.
 func (c *Client) Type(ctx context.Context, selector string, text string) error {
+	return c.TypeWithDelay(ctx, selector, text, 50)
+}
+
+// TypeWithDelay types text into an element with a configurable delay.
+func (c *Client) TypeWithDelay(ctx context.Context, selector string, text string, delay int) error {
 	if c.daemon {
-		return c.daemonExec(ctx, "type", map[string]any{"selector": selector, "text": text, "delay": 50})
+		return c.daemonExec(ctx, "type", map[string]any{"selector": selector, "text": text, "delay": delay})
 	}
-	return c.browser.Type(ctx, selector, text, 50)
+	return c.browser.Type(ctx, selector, text, delay)
 }
 
 // Press presses a keyboard key.
@@ -660,7 +679,8 @@ func (c *Client) CloseTab(ctx context.Context, targetID string) error {
 	return c.browser.CloseTab(ctx, targetID)
 }
 
-// Close closes the client connection.
+// Close closes the client connection. In daemon mode it only releases the
+// local client; use CloseSession to shut down the daemon and its browser.
 func (c *Client) Close() error {
 	if c.daemon {
 		return nil
@@ -669,6 +689,15 @@ func (c *Client) Close() error {
 		return c.browser.Close()
 	}
 	return nil
+}
+
+// CloseSession shuts down the daemon session and its browser. In direct mode
+// it closes the browser connection and any process launched by this client.
+func (c *Client) CloseSession(ctx context.Context) error {
+	if c.daemon {
+		return c.daemonExec(ctx, "close", nil)
+	}
+	return c.Close()
 }
 
 // IsConnected reports whether the connection is alive.
@@ -777,12 +806,20 @@ func (c *Client) daemonSend(ctx context.Context, conn net.Conn, action string, e
 	}
 
 	data = append(data, '\n')
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetWriteDeadline(deadline)
+	} else {
+		_ = conn.SetWriteDeadline(time.Now().Add(daemonRequestTimeout))
+	}
 	if _, err := conn.Write(data); err != nil {
 		return nil, fmt.Errorf("write request: %w", err)
 	}
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = conn.SetReadDeadline(deadline)
+
+	readDeadline := time.Now().Add(daemonRequestTimeout)
+	if deadline, ok := ctx.Deadline(); ok && deadline.Before(readDeadline) {
+		readDeadline = deadline
 	}
+	_ = conn.SetReadDeadline(readDeadline)
 
 	line, err := bufio.NewReader(conn).ReadBytes('\n')
 	if err != nil {

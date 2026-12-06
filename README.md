@@ -40,19 +40,22 @@ go install github.com/startvibecoding/vibe-browser/cmd/vibe-browser@latest
 
 ## Quick Start
 
+Start a daemon in one terminal to keep browser state across CLI invocations:
+
 ```bash
-# Open a page (auto-launches Chrome if not running)
+# Terminal 1
+vibe-browser daemon --session default
+
+# Terminal 2
 vibe-browser open https://example.com
-
-# Get page title
 vibe-browser get title
-
-# Take a screenshot
 vibe-browser screenshot --output page.png
-
-# Take a snapshot of interactive elements
 vibe-browser snapshot --interactive
 ```
+
+Without a running daemon, CLI commands retain the legacy direct mode: they
+connect to a discovered browser or launch a short-lived one. Use `--cdp-url`
+when connecting directly to a long-lived browser you manage yourself.
 
 With `--interactive`, contenteditable rich-text editors (ProseMirror, Quill,
 …) are surfaced as `editor` nodes with an `[editable:…]` marker. If the page
@@ -167,9 +170,15 @@ vibe-browser open https://example.com --session my-session
 ### MCP Server
 
 ```bash
-# Start MCP server for AI agents
+# Recommended: start a daemon session first
+vibe-browser daemon --session my-session
+
+# Then start MCP in another terminal
 vibe-browser mcp --session my-session
 ```
+
+If no daemon is available, MCP falls back to a direct browser session for the
+lifetime of the MCP process.
 
 ## Flags
 
@@ -253,7 +262,8 @@ func main() {
 
 By default `GetHTML` returns at most 50 KB of HTML (with a truncation notice)
 so large pages cannot blow up your context. Use `GetHTMLWithOptions` to opt out
-or set a custom cap:
+or set a custom cap. Launched browsers are headless by default; set
+`Options.HeadlessMode` to a pointer to `false` when a headed browser is required:
 
 ```go
 // Full document, no truncation.

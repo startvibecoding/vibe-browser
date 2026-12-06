@@ -15,6 +15,7 @@ import (
 	"github.com/startvibecoding/vibe-browser/internal/chrome"
 	"github.com/startvibecoding/vibe-browser/pkg/browser"
 	"github.com/startvibecoding/vibe-browser/pkg/cdp"
+	"github.com/startvibecoding/vibe-browser/pkg/client"
 	"github.com/startvibecoding/vibe-browser/pkg/daemon"
 	"github.com/startvibecoding/vibe-browser/pkg/protocol"
 	"github.com/stretchr/testify/assert"
@@ -77,8 +78,8 @@ func cmdRuntimeResult(value any) string {
 func withCommandBrowser(t *testing.T, fake *cmdFakeCDP) {
 	t.Helper()
 	oldConnect := connectBrowser
-	connectBrowser = func(context.Context, string, string, bool, string, ...string) (*browser.Browser, error) {
-		return browser.New(fake, slog.Default()), nil
+	connectBrowser = func(context.Context, string, string, bool, string, ...string) (*client.Client, error) {
+		return client.NewFromBrowser(browser.New(fake, slog.Default())), nil
 	}
 	t.Cleanup(func() {
 		connectBrowser = oldConnect
@@ -657,13 +658,13 @@ func TestRunParsesFlagsEnvAndBrowserType(t *testing.T) {
 	var seenHeadless bool
 	var seenExecPath string
 	var seenBrowserType string
-	connectBrowser = func(ctx context.Context, cdpURL, session string, headless bool, execPath string, browserType ...string) (*browser.Browser, error) {
+	connectBrowser = func(ctx context.Context, cdpURL, session string, headless bool, execPath string, browserType ...string) (*client.Client, error) {
 		seenCDPURL = cdpURL
 		seenSession = session
 		seenHeadless = headless
 		seenExecPath = execPath
 		seenBrowserType = currentBrowserType
-		return browser.New(fake, slog.Default()), nil
+		return client.NewFromBrowser(browser.New(fake, slog.Default())), nil
 	}
 	t.Cleanup(func() { connectBrowser = oldConnect })
 	t.Setenv("VIBE_BROWSER_CDP_URL", "ws://env")
@@ -864,6 +865,21 @@ func TestMainUsesRunExitCode(t *testing.T) {
 func TestConnectBrowserDefaultPaths(t *testing.T) {
 	ctx := context.Background()
 
+	t.Run("prefers daemon session", func(t *testing.T) {
+		restoreCommandServiceStubs(t)
+		connectDaemon = func(ctx context.Context, opts *client.Options) (*client.Client, error) {
+			assert.Equal(t, "my-session", opts.Session)
+			return client.NewFromBrowser(browser.New(newCmdFakeCDP(), logger)), nil
+		}
+		autoConnectCDP = func() (string, error) {
+			t.Fatal("direct discovery should not run when daemon is available")
+			return "", nil
+		}
+		c, err := connectBrowserDefault(ctx, "", "my-session", true, "")
+		require.NoError(t, err)
+		require.NotNil(t, c)
+	})
+
 	t.Run("direct cdp", func(t *testing.T) {
 		restoreCommandServiceStubs(t)
 		var connected string
@@ -991,11 +1007,12 @@ func TestCommandInjectedServices(t *testing.T) {
 			return fake, nil
 		}
 		output, err := captureStdout(t, func() error {
-			return cmdDaemon(ctx, "sdk", true, "/bin/browser")
+			return cmdDaemon(ctx, "sdk", true, "/bin/browser", "brave")
 		})
 		require.NoError(t, err)
 		assert.True(t, fake.started)
 		assert.Equal(t, "/bin/browser", fake.launchOpts.ExecutablePath)
+		assert.Equal(t, protocol.BrowserBrave, fake.launchOpts.Browser)
 		assert.Contains(t, output, "Daemon started")
 	})
 
@@ -1004,7 +1021,7 @@ func TestCommandInjectedServices(t *testing.T) {
 		newDaemonServer = func(opts *daemon.Options) (daemonServer, error) {
 			return &fakeDaemonServer{startErr: errors.New("start failed"), done: make(chan struct{})}, nil
 		}
-		err := cmdDaemon(ctx, "sdk", true, "")
+		err := cmdDaemon(ctx, "sdk", true, "", "")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "start failed")
 	})
@@ -1170,6 +1187,7 @@ func restoreCommandServiceStubs(t *testing.T) {
 	oldLaunchChrome := launchChrome
 	oldConnectToCDP := connectToCDP
 	oldConnectCDPClient := connectCDPClient
+	oldConnectDaemon := connectDaemon
 	t.Cleanup(func() {
 		autoConnectCDP = oldAutoConnect
 		newDaemonServer = oldNewDaemon
@@ -1181,6 +1199,7 @@ func restoreCommandServiceStubs(t *testing.T) {
 		launchChrome = oldLaunchChrome
 		connectToCDP = oldConnectToCDP
 		connectCDPClient = oldConnectCDPClient
+		connectDaemon = oldConnectDaemon
 	})
 }
 

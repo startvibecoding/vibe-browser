@@ -10,12 +10,14 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -81,13 +83,15 @@ type LaunchOptions struct {
 
 // Process represents a running browser process.
 type Process struct {
-	cmd         *exec.Cmd
-	Browser     BrowserType
-	Executable  string
-	UserDataDir string
-	CDPURL      string
-	RemotePort  int
-	PID         int
+	cmd             *exec.Cmd
+	Browser         BrowserType
+	Executable      string
+	UserDataDir     string
+	CDPURL          string
+	RemotePort      int
+	PID             int
+	tempUserDataDir bool
+	killOnce        sync.Once
 }
 
 // CDPWebSocketURL returns the browser-level DevTools WebSocket URL.
@@ -467,25 +471,32 @@ func Launch(ctx context.Context, opts LaunchOptions, logger *slog.Logger) (*Proc
 		}
 	}
 
-	// Determine remote port
-	remotePort := opts.RemotePort
-	if remotePort == 0 {
-		remotePort = DefaultCDPPort
-	}
-
 	remoteAddr := opts.RemoteAddress
 	if remoteAddr == "" {
 		remoteAddr = "127.0.0.1"
 	}
 
-	// Prepare user data directory
+	// Determine remote port. Port zero selects an available loopback port,
+	// allowing multiple independent browser processes.
+	remotePort := opts.RemotePort
+	if remotePort == 0 {
+		listener, err := net.Listen("tcp", net.JoinHostPort(remoteAddr, "0"))
+		if err != nil {
+			return nil, fmt.Errorf("find free CDP port: %w", err)
+		}
+		remotePort = listener.Addr().(*net.TCPAddr).Port
+		listener.Close()
+	}
+
 	userDataDir := opts.UserDataDir
+	tempUserDataDir := false
 	if userDataDir == "" {
 		tmpDir, err := os.MkdirTemp("", "vibe-browser-")
 		if err != nil {
 			return nil, fmt.Errorf("create temp dir: %w", err)
 		}
 		userDataDir = tmpDir
+		tempUserDataDir = true
 	}
 
 	// Build arguments
@@ -556,22 +567,30 @@ func Launch(ctx context.Context, opts LaunchOptions, logger *slog.Logger) (*Proc
 	cmd.SysProcAttr = getSysProcAttr()
 
 	if err := cmd.Start(); err != nil {
+		if tempUserDataDir {
+			os.RemoveAll(userDataDir)
+		}
 		return nil, fmt.Errorf("start browser: %w", err)
 	}
 
 	p := &Process{
-		cmd:         cmd,
-		Browser:     opts.Browser,
-		Executable:  execPath,
-		UserDataDir: userDataDir,
-		RemotePort:  remotePort,
-		PID:         cmd.Process.Pid,
+		cmd:             cmd,
+		Browser:         opts.Browser,
+		Executable:      execPath,
+		UserDataDir:     userDataDir,
+		RemotePort:      remotePort,
+		PID:             cmd.Process.Pid,
+		tempUserDataDir: tempUserDataDir,
 	}
 
 	// Wait for CDP to become available
 	cdpURL, err := waitForCDP(ctx, remoteAddr, remotePort, logger)
 	if err != nil {
 		cmd.Process.Kill()
+		cmd.Wait()
+		if tempUserDataDir {
+			os.RemoveAll(userDataDir)
+		}
 		return nil, fmt.Errorf("wait for CDP: %w", err)
 	}
 
@@ -606,16 +625,18 @@ func waitForCDP(ctx context.Context, host string, port int, logger *slog.Logger)
 	}
 }
 
-// Kill terminates the browser process.
+// Kill terminates the browser process. It is safe to call more than once.
 func (p *Process) Kill() {
-	if p.cmd != nil && p.cmd.Process != nil {
-		p.cmd.Process.Kill()
-		p.cmd.Wait()
-	}
-	// Clean up temp user data dir
-	if p.UserDataDir != "" && strings.Contains(p.UserDataDir, "vibe-browser-") {
-		os.RemoveAll(p.UserDataDir)
-	}
+	p.killOnce.Do(func() {
+		if p.cmd != nil && p.cmd.Process != nil {
+			p.cmd.Process.Kill()
+			p.cmd.Wait()
+		}
+		// Only remove directories created by Launch, never user-supplied profiles.
+		if p.tempUserDataDir && p.UserDataDir != "" {
+			os.RemoveAll(p.UserDataDir)
+		}
+	})
 }
 
 // ListTargets returns the list of available DevTools targets.

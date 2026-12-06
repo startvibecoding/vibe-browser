@@ -19,11 +19,12 @@ import (
 
 // Message represents a CDP JSON message (command or response/event).
 type Message struct {
-	ID     int64           `json:"id,omitempty"`
-	Method string          `json:"method,omitempty"`
-	Params json.RawMessage `json:"params,omitempty"`
-	Result json.RawMessage `json:"result,omitempty"`
-	Error  *Error          `json:"error,omitempty"`
+	ID        int64           `json:"id,omitempty"`
+	Method    string          `json:"method,omitempty"`
+	Params    json.RawMessage `json:"params,omitempty"`
+	Result    json.RawMessage `json:"result,omitempty"`
+	Error     *Error          `json:"error,omitempty"`
+	SessionID string          `json:"sessionId,omitempty"`
 }
 
 // Error is a CDP protocol error.
@@ -54,6 +55,7 @@ type Client struct {
 	done      chan struct{}
 	closeOnce sync.Once
 	logger    *slog.Logger
+	droppedEvents atomic.Uint64
 }
 
 var keepaliveInterval = 30 * time.Second
@@ -127,9 +129,16 @@ func (c *Client) readLoop() {
 				ch <- &msg
 			}
 		} else if msg.Method != "" {
-			c.eventCh <- Event{
-				Method: msg.Method,
-				Params: msg.Params,
+			event := Event{
+				Method:    msg.Method,
+				Params:    msg.Params,
+				SessionID: msg.SessionID,
+			}
+			// Never block response dispatch on an unattended event stream.
+			select {
+			case c.eventCh <- event:
+			default:
+				c.droppedEvents.Add(1)
 			}
 		}
 	}
@@ -212,6 +221,9 @@ func (c *Client) Send(ctx context.Context, method string, params any) (*Message,
 		c.mu.Unlock()
 		return nil, ctx.Err()
 	case <-c.done:
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
 		return nil, fmt.Errorf("cdp: connection closed")
 	}
 }
@@ -267,8 +279,17 @@ func (c *Client) SendToSession(ctx context.Context, method string, params any, s
 		c.mu.Unlock()
 		return nil, ctx.Err()
 	case <-c.done:
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
 		return nil, fmt.Errorf("cdp: connection closed")
 	}
+}
+
+// DroppedEvents returns the number of events discarded because the event
+// buffer was full. Responses are never dropped.
+func (c *Client) DroppedEvents() uint64 {
+	return c.droppedEvents.Load()
 }
 
 // Events returns the channel of incoming CDP events.

@@ -16,6 +16,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/startvibecoding/vibe-browser/internal/chrome"
 	"github.com/startvibecoding/vibe-browser/pkg/browser"
@@ -24,16 +25,19 @@ import (
 
 // Server is the daemon server that manages browser sessions.
 type Server struct {
-	session    string
-	socketPath string
-	pidPath    string
-	version    string
-	listener   net.Listener
-	browser    browserSession
-	chrome     daemonChromeProcess
-	logger     *slog.Logger
-	mu         sync.RWMutex
-	done       chan struct{}
+	session      string
+	socketPath   string
+	pidPath      string
+	version      string
+	listener     net.Listener
+	browser      browserSession
+	chrome       daemonChromeProcess
+	logger       *slog.Logger
+	commandMu    sync.Mutex
+	lifecycleMu  sync.Mutex
+	shutdownOnce sync.Once
+	started      bool
+	done         chan struct{}
 }
 
 type daemonChromeProcess interface {
@@ -98,7 +102,8 @@ var (
 	connectBrowserCDP = func(ctx context.Context, wsURL string, logger *slog.Logger) (browserSession, error) {
 		return browser.ConnectToCDP(ctx, wsURL, logger)
 	}
-	listenUnix = net.Listen
+	listenUnix  = net.Listen
+	chmodSocket = os.Chmod
 )
 
 // Options configures the daemon server.
@@ -121,6 +126,10 @@ func NewServer(opts *Options) (*Server, error) {
 	session := opts.Session
 	if session == "" {
 		session = "default"
+	}
+
+	if session == "." || session == ".." || strings.ContainsAny(session, `/\\`) {
+		return nil, fmt.Errorf("daemon: invalid session name %q", session)
 	}
 
 	socketDir := opts.SocketDir
@@ -149,20 +158,27 @@ func NewServer(opts *Options) (*Server, error) {
 
 // Start starts the daemon server.
 func (s *Server) Start(ctx context.Context, launchOpts *protocol.LaunchOptions) error {
-	// Write PID file
-	if err := os.WriteFile(s.pidPath, []byte(fmt.Sprintf("%d", os.Getpid())), 0644); err != nil {
-		return fmt.Errorf("daemon: write pid file: %w", err)
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	if s.started {
+		return fmt.Errorf("daemon: server already started")
+	}
+	select {
+	case <-s.done:
+		return fmt.Errorf("daemon: server is shut down")
+	default:
 	}
 
-	// Clean up stale socket
-	os.Remove(s.socketPath)
-
-	// Launch browser
-	chromeOpts := chrome.LaunchOptions{
-		Headless:       true,
-		ExecutablePath: "",
+	// Do not unlink a socket that still belongs to a live daemon.
+	if conn, err := net.DialTimeout("unix", s.socketPath, 100*time.Millisecond); err == nil {
+		conn.Close()
+		return fmt.Errorf("daemon: session %q is already running", s.session)
+	}
+	if err := os.Remove(s.socketPath); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("daemon: remove stale socket: %w", err)
 	}
 
+	chromeOpts := chrome.LaunchOptions{Headless: true}
 	if launchOpts != nil {
 		chromeOpts.Headless = launchOpts.Headless
 		chromeOpts.Browser = chrome.BrowserType(launchOpts.Browser)
@@ -183,8 +199,6 @@ func (s *Server) Start(ctx context.Context, launchOpts *protocol.LaunchOptions) 
 	}
 	s.chrome = proc
 
-	// Connect to a page target. High-level browser operations use page-scoped
-	// CDP commands, so daemon mode must mirror SDK direct launch behavior.
 	b, err := connectBrowserCDP(ctx, proc.CDPWebSocketURL(), s.logger)
 	if err != nil {
 		proc.Kill()
@@ -195,22 +209,27 @@ func (s *Server) Start(ctx context.Context, launchOpts *protocol.LaunchOptions) 
 	}
 	s.browser = b
 
-	// Start listening
 	listener, err := listenUnix("unix", s.socketPath)
 	if err != nil {
 		b.Close()
 		return fmt.Errorf("daemon: listen: %w", err)
 	}
+	if err := chmodSocket(s.socketPath, 0600); err != nil {
+		listener.Close()
+		b.Close()
+		return fmt.Errorf("daemon: chmod socket: %w", err)
+	}
+	if err := os.WriteFile(s.pidPath, []byte(fmt.Sprintf("%d", os.Getpid())), 0644); err != nil {
+		listener.Close()
+		b.Close()
+		os.Remove(s.socketPath)
+		return fmt.Errorf("daemon: write pid file: %w", err)
+	}
+
 	s.listener = listener
-
-	// Set socket permissions
-	os.Chmod(s.socketPath, 0600)
-
+	s.started = true
 	s.logger.Info("daemon: listening", "socket", s.socketPath, "session", s.session)
-
-	// Accept connections
 	go s.acceptLoop(ctx)
-
 	return nil
 }
 
@@ -222,10 +241,15 @@ func (s *Server) acceptLoop(ctx context.Context) {
 			select {
 			case <-s.done:
 				return
+			case <-ctx.Done():
+				return
 			default:
-				s.logger.Error("daemon: accept error", "err", err)
+			}
+			if ne, ok := err.(net.Error); ok && ne.Timeout() {
 				continue
 			}
+			s.logger.Error("daemon: accept error", "err", err)
+			return
 		}
 
 		go s.handleConnection(ctx, conn)
@@ -262,8 +286,17 @@ func (s *Server) handleConnection(ctx context.Context, conn net.Conn) {
 
 // executeCommand executes a command and returns the response.
 func (s *Server) executeCommand(ctx context.Context, action string, req map[string]any) protocol.Response {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	// Shutdown must not run while holding commandMu because it waits for any
+	// in-flight command to finish.
+	if action == "close" {
+		s.Shutdown()
+		return protocol.Response{Success: true}
+	}
+
+	// A daemon owns one browser page. Serializing commands prevents concurrent
+	// navigations and event waiters from consuming each other's CDP events.
+	s.commandMu.Lock()
+	defer s.commandMu.Unlock()
 
 	if s.browser == nil {
 		return protocol.Response{
@@ -842,10 +875,6 @@ func (s *Server) executeCommand(ctx context.Context, action string, req map[stri
 		}
 		return protocol.Response{Success: true}
 
-	case "close":
-		s.Shutdown()
-		return protocol.Response{Success: true}
-
 	case "ping":
 		return protocol.Response{
 			Success: true,
@@ -871,32 +900,31 @@ func (s *Server) writeResponse(conn net.Conn, resp protocol.Response) {
 	conn.Write(data)
 }
 
-// Shutdown gracefully shuts down the daemon.
+// Shutdown gracefully shuts down the daemon. It is safe to call repeatedly
+// and from multiple goroutines.
 func (s *Server) Shutdown() {
-	select {
-	case <-s.done:
-		return // already shutting down
-	default:
-	}
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	s.shutdownOnce.Do(func() {
+		s.commandMu.Lock()
+		defer s.commandMu.Unlock()
 
-	s.logger.Info("daemon: shutting down", "session", s.session)
+		s.logger.Info("daemon: shutting down", "session", s.session)
+		if s.browser != nil {
+			s.browser.Close()
+		}
+		if s.chrome != nil {
+			s.chrome.Kill()
+		}
+		if s.listener != nil {
+			s.listener.Close()
+		}
 
-	if s.browser != nil {
-		s.browser.Close()
-	}
-	if s.chrome != nil {
-		s.chrome.Kill()
-	}
-	if s.listener != nil {
-		s.listener.Close()
-	}
-
-	// Clean up files
-	os.Remove(s.socketPath)
-	os.Remove(s.pidPath)
-	os.Remove(strings.TrimSuffix(s.socketPath, ".sock") + ".version")
-
-	close(s.done)
+		os.Remove(s.socketPath)
+		os.Remove(s.pidPath)
+		os.Remove(strings.TrimSuffix(s.socketPath, ".sock") + ".version")
+		close(s.done)
+	})
 }
 
 // Done returns a channel that is closed when the server shuts down.

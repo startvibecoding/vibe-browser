@@ -11,7 +11,9 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -51,6 +53,7 @@ type Browser struct {
 	pageCDP       cdpClient // Page-level CDP client
 	pageTarget    *Target
 	processKiller ProcessKiller // Function to kill the browser process
+	navigationMu  sync.Mutex
 }
 
 type runtimeEvalResult struct {
@@ -102,7 +105,7 @@ func (b *Browser) connectToPage(ctx context.Context) error {
 	host, port := extractHostPort(b.browserURL)
 
 	// List targets
-	targets, err := listTargets(host, port)
+	targets, err := listTargets(ctx, host, port)
 	if err != nil {
 		return fmt.Errorf("list targets: %w", err)
 	}
@@ -138,11 +141,19 @@ func (b *Browser) connectToPage(ctx context.Context) error {
 // createTarget creates a new page target.
 func (b *Browser) createTarget(ctx context.Context, host string, port int) (*Target, error) {
 	url := fmt.Sprintf("http://%s:%d/json/new?about:blank", host, port)
-	resp, err := http.Get(url)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, fmt.Errorf("create target: %w", err)
+	}
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("create target: %w", err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("create target: unexpected status %d", resp.StatusCode)
+	}
 
 	var target Target
 	if err := json.NewDecoder(resp.Body).Decode(&target); err != nil {
@@ -153,13 +164,21 @@ func (b *Browser) createTarget(ctx context.Context, host string, port int) (*Tar
 }
 
 // listTargets returns the list of browser targets.
-func listTargets(host string, port int) ([]Target, error) {
+func listTargets(ctx context.Context, host string, port int) ([]Target, error) {
 	url := fmt.Sprintf("http://%s:%d/json/list", host, port)
-	resp, err := http.Get(url)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("list targets: unexpected status %d", resp.StatusCode)
+	}
 
 	var targets []Target
 	if err := json.NewDecoder(resp.Body).Decode(&targets); err != nil {
@@ -171,20 +190,25 @@ func listTargets(host string, port int) ([]Target, error) {
 
 // extractHostPort extracts host and port from a WebSocket URL.
 func extractHostPort(wsURL string) (string, int) {
-	// ws://127.0.0.1:9222/devtools/browser/xxx
-	url := strings.TrimPrefix(wsURL, "ws://")
-	url = strings.TrimPrefix(url, "wss://")
+	u, err := url.Parse(wsURL)
+	if err == nil && u.Hostname() != "" {
+		port := 9222
+		if p := u.Port(); p != "" {
+			fmt.Sscanf(p, "%d", &port)
+		}
+		return u.Hostname(), port
+	}
 
-	parts := strings.SplitN(url, "/", 2)
+	// Preserve the historical fallback for malformed/non-URL input.
+	raw := strings.TrimPrefix(strings.TrimPrefix(wsURL, "ws://"), "wss://")
+	parts := strings.SplitN(raw, "/", 2)
 	hostPort := parts[0]
-
 	hostParts := strings.SplitN(hostPort, ":", 2)
 	host := hostParts[0]
 	port := 9222
 	if len(hostParts) > 1 {
 		fmt.Sscanf(hostParts[1], "%d", &port)
 	}
-
 	return host, port
 }
 
@@ -271,6 +295,12 @@ func resultBool(result *runtimeEvalResult) bool {
 
 // Navigate navigates the browser to a URL.
 func (b *Browser) Navigate(ctx context.Context, url string, opts *protocol.NavigationOptions) error {
+	b.navigationMu.Lock()
+	defer b.navigationMu.Unlock()
+	return b.navigateLocked(ctx, url, opts)
+}
+
+func (b *Browser) navigateLocked(ctx context.Context, url string, opts *protocol.NavigationOptions) error {
 	client := b.getClient()
 
 	// Enable Page domain first
@@ -305,7 +335,7 @@ func (b *Browser) Navigate(ctx context.Context, url string, opts *protocol.Navig
 
 	// Wait for load if requested
 	if opts != nil && opts.WaitUntil != "" {
-		return b.waitForLoad(ctx, opts.WaitUntil, opts.Timeout)
+		return b.waitForLoadLocked(ctx, opts.WaitUntil, opts.Timeout)
 	}
 
 	return nil
@@ -313,6 +343,12 @@ func (b *Browser) Navigate(ctx context.Context, url string, opts *protocol.Navig
 
 // waitForLoad waits for a specific load state.
 func (b *Browser) waitForLoad(ctx context.Context, state string, timeout int) error {
+	b.navigationMu.Lock()
+	defer b.navigationMu.Unlock()
+	return b.waitForLoadLocked(ctx, state, timeout)
+}
+
+func (b *Browser) waitForLoadLocked(ctx context.Context, state string, timeout int) error {
 	client := b.getClient()
 
 	if timeout == 0 {
@@ -355,7 +391,7 @@ func (b *Browser) waitForLoad(ctx context.Context, state string, timeout int) er
 			}
 		}
 	case "networkidle":
-		return b.waitForNetworkIdle(waitCtx, timeout)
+		return b.waitForNetworkIdleLocked(waitCtx, timeout)
 	default:
 		return nil
 	}
@@ -363,6 +399,12 @@ func (b *Browser) waitForLoad(ctx context.Context, state string, timeout int) er
 
 // waitForNetworkIdle waits until there are no more than 0 network connections for 500ms.
 func (b *Browser) waitForNetworkIdle(ctx context.Context, timeout int) error {
+	b.navigationMu.Lock()
+	defer b.navigationMu.Unlock()
+	return b.waitForNetworkIdleLocked(ctx, timeout)
+}
+
+func (b *Browser) waitForNetworkIdleLocked(ctx context.Context, timeout int) error {
 	client := b.getClient()
 
 	_, err := client.Send(ctx, "Network.enable", nil)
@@ -943,7 +985,7 @@ func (b *Browser) Screenshot(ctx context.Context, opts *protocol.ScreenshotOptio
 			params["captureBeyondViewport"] = true
 		}
 		if opts.Selector != "" {
-			x, y, width, height, err := b.resolveElementBox(ctx, opts.Selector)
+			x, y, width, height, err := b.resolveElementPageBox(ctx, opts.Selector)
 			if err != nil {
 				return nil, err
 			}
@@ -1016,8 +1058,65 @@ func (b *Browser) Snapshot(ctx context.Context, opts *protocol.SnapshotOptions) 
 		return "", err
 	}
 
+	// Optionally restrict the tree to the AX node backing a CSS selector.
+	rootID := ""
+	if opts != nil && opts.Selector != "" {
+		nodeID, err := b.resolveNodeID(ctx, opts.Selector)
+		if err != nil {
+			return "", fmt.Errorf("snapshot selector: %w", err)
+		}
+		descMsg, err := client.Send(ctx, "DOM.describeNode", map[string]any{"nodeId": nodeID})
+		if err != nil {
+			return "", fmt.Errorf("snapshot describe node: %w", err)
+		}
+		var desc struct {
+			Node struct {
+				BackendNodeID int `json:"backendNodeId"`
+			} `json:"node"`
+		}
+		if err := json.Unmarshal(descMsg.Result, &desc); err != nil {
+			return "", err
+		}
+		for _, node := range result.Nodes {
+			if node.BackendDOMNodeID == desc.Node.BackendNodeID {
+				rootID = node.NodeID
+				break
+			}
+		}
+		if rootID == "" {
+			return "", fmt.Errorf("snapshot selector %q has no accessibility node", opts.Selector)
+		}
+		result.Nodes = axSubtree(result.Nodes, rootID)
+	}
+
 	// Build and format the tree
 	return formatAXTree(result.Nodes, opts), nil
+}
+
+func axSubtree(nodes []AXNode, rootID string) []AXNode {
+	byID := make(map[string]AXNode, len(nodes))
+	for _, node := range nodes {
+		byID[node.NodeID] = node
+	}
+	var out []AXNode
+	seen := make(map[string]bool)
+	var walk func(string)
+	walk = func(id string) {
+		if seen[id] {
+			return
+		}
+		seen[id] = true
+		node, ok := byID[id]
+		if !ok {
+			return
+		}
+		out = append(out, node)
+		for _, child := range node.ChildIDs {
+			walk(child)
+		}
+	}
+	walk(rootID)
+	return out
 }
 
 // AXNode represents an accessibility tree node.
@@ -1100,32 +1199,43 @@ func formatAXTree(nodes []AXNode, opts *protocol.SnapshotOptions) string {
 	}
 
 	interactive := opts != nil && opts.Interactive
+	compact := opts != nil && opts.Compact
+	maxDepth := 0
+	includeURLs := false
+	if opts != nil {
+		maxDepth = opts.Depth
+		includeURLs = opts.URLs
+	}
 
 	var sb strings.Builder
 	refCounter := 0
+	visited := make(map[string]bool)
 
 	var walk func(nodeID string, depth int)
 	walk = func(nodeID string, depth int) {
+		if visited[nodeID] || (maxDepth > 0 && depth > maxDepth) {
+			return
+		}
+		visited[nodeID] = true
 		node, ok := nodeMap[nodeID]
-		if !ok || node.Ignored {
+		if !ok {
 			return
 		}
 
 		role := ""
-		if node.Role != nil {
+		if node.Role != nil && node.Role.Value != nil {
 			role = fmt.Sprint(node.Role.Value)
 		}
 
 		name := ""
-		if node.Name != nil {
+		if node.Name != nil && node.Name.Value != nil {
 			name = fmt.Sprint(node.Name.Value)
 		}
 
 		interactiveNode := isInteractiveNode(node, role)
 
-		// In interactive-only mode, skip non-interactive nodes but still
-		// descend so their interactive descendants are surfaced.
-		if interactive && !interactiveNode {
+		// Ignored AX nodes can still have interactive descendants.
+		if node.Ignored || (interactive && !interactiveNode) {
 			for _, childID := range node.ChildIDs {
 				walk(childID, depth)
 			}
@@ -1133,6 +1243,9 @@ func formatAXTree(nodes []AXNode, opts *protocol.SnapshotOptions) string {
 		}
 
 		indent := strings.Repeat("  ", depth)
+		if compact {
+			indent = ""
+		}
 
 		// Reference IDs make interactive elements targetable by agents.
 		refID := ""
@@ -1173,6 +1286,10 @@ func formatAXTree(nodes []AXNode, opts *protocol.SnapshotOptions) string {
 			case "disabled":
 				if fmt.Sprint(prop.Value.Value) == "true" {
 					line += " [disabled]"
+				}
+			case "url":
+				if includeURLs && prop.Value.Value != nil {
+					line += " [url:" + fmt.Sprint(prop.Value.Value) + "]"
 				}
 			}
 		}
@@ -1232,25 +1349,51 @@ func (b *Browser) resolveElementCenter(ctx context.Context, selector string) (fl
 	return x + width/2, y + height/2, nil
 }
 
-// resolveElementBox returns the page-space bounding box of an element.
+// resolveElementBox returns the viewport-space bounding box of an element,
+// scrolling it into view first so CDP Input commands receive usable coordinates.
 func (b *Browser) resolveElementBox(ctx context.Context, selector string) (float64, float64, float64, float64, error) {
 	result, err := b.eval(ctx, fmt.Sprintf(`
-			(function() {
-				var el = document.querySelector(%q);
-				if (!el) throw new Error('Element not found: %s');
-				var rect = el.getBoundingClientRect();
-				return {
-					x: rect.x + window.scrollX,
-					y: rect.y + window.scrollY,
-					width: rect.width,
-					height: rect.height
-				};
-			})()
-		`, selector, selector))
+		(function() {
+			var el = document.querySelector(%q);
+			if (!el) throw new Error('Element not found: %s');
+			el.scrollIntoView({block: 'center', inline: 'center'});
+			var rect = el.getBoundingClientRect();
+			return {
+				x: rect.x,
+				y: rect.y,
+				width: rect.width,
+				height: rect.height
+			};
+		})()
+	`, selector, selector))
 	if err != nil {
 		return 0, 0, 0, 0, err
 	}
+	return decodeElementBox(result, selector)
+}
 
+// resolveElementPageBox returns page-space coordinates for screenshot clips.
+func (b *Browser) resolveElementPageBox(ctx context.Context, selector string) (float64, float64, float64, float64, error) {
+	result, err := b.eval(ctx, fmt.Sprintf(`
+		(function() {
+			var el = document.querySelector(%q);
+			if (!el) throw new Error('Element not found: %s');
+			var rect = el.getBoundingClientRect();
+			return {
+				x: rect.x + window.scrollX,
+				y: rect.y + window.scrollY,
+				width: rect.width,
+				height: rect.height
+			};
+		})()
+	`, selector, selector))
+	if err != nil {
+		return 0, 0, 0, 0, err
+	}
+	return decodeElementBox(result, selector)
+}
+
+func decodeElementBox(result *runtimeEvalResult, selector string) (float64, float64, float64, float64, error) {
 	var box struct {
 		X      float64 `json:"x"`
 		Y      float64 `json:"y"`

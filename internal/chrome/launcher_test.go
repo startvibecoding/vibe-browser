@@ -250,10 +250,19 @@ func jsonResponse(status int, body string) *http.Response {
 func TestProcessKillRemovesTempDir(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "vibe-browser-test")
 	require.NoError(t, os.MkdirAll(dir, 0755))
-	p := &Process{UserDataDir: dir}
+	p := &Process{UserDataDir: dir, tempUserDataDir: true}
 	p.Kill()
 	_, err := os.Stat(dir)
 	assert.True(t, os.IsNotExist(err))
+}
+
+func TestProcessKillPreservesUserSuppliedProfile(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "vibe-browser-user-profile")
+	require.NoError(t, os.MkdirAll(dir, 0755))
+	p := &Process{UserDataDir: dir}
+	p.Kill()
+	_, err := os.Stat(dir)
+	require.NoError(t, err)
 }
 
 func TestLaunchFindBrowserError(t *testing.T) {
@@ -293,6 +302,7 @@ func TestLaunchSuccessMapsOptionsAndKillsTempProfile(t *testing.T) {
 	defer proc.Kill()
 
 	assert.Contains(t, proc.CDPURL, "/devtools/browser/launched")
+	assert.NotContains(t, proc.CDPURL, "127.0.0.1:9222/")
 	assert.Contains(t, proc.UserDataDir, "vibe-browser-")
 	assert.Eventually(t, func() bool {
 		data, err := os.ReadFile(argsPath)

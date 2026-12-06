@@ -198,6 +198,48 @@ func TestReadLoopIgnoresInvalidJSON(t *testing.T) {
 	assert.True(t, got["ok"])
 }
 
+func TestClientEventFloodDoesNotBlockResponses(t *testing.T) {
+	c, conn := newTestClient(t)
+	defer c.Close()
+
+	go func() {
+		for i := 0; i < 5000; i++ {
+			_ = conn.writeJSON(map[string]any{
+				"method": "Runtime.consoleAPICalled",
+				"params": map[string]any{"type": "log"},
+			})
+		}
+		var msg map[string]any
+		_ = conn.readJSON(&msg)
+		_ = conn.writeJSON(map[string]any{"id": msg["id"], "result": map[string]any{"ok": true}})
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	resp, err := c.Send(ctx, "Runtime.evaluate", nil)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"ok":true}`, string(resp.Result))
+	assert.Positive(t, c.DroppedEvents())
+}
+
+func TestClientEventIncludesSessionID(t *testing.T) {
+	c, conn := newTestClient(t)
+	defer c.Close()
+	go func() {
+		_ = conn.writeJSON(map[string]any{
+			"method":    "Page.loadEventFired",
+			"sessionId": "session-1",
+		})
+	}()
+
+	select {
+	case event := <-c.Events():
+		assert.Equal(t, "session-1", event.SessionID)
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for session event")
+	}
+}
+
 type testWSServer struct {
 	conn net.Conn
 	br   *bufio.Reader

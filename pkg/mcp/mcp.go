@@ -7,12 +7,17 @@ package mcp
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"strings"
+	"sync"
+
+	"github.com/startvibecoding/vibe-browser/pkg/client"
+	"github.com/startvibecoding/vibe-browser/pkg/protocol"
 )
 
 // Server is the MCP server.
@@ -22,6 +27,55 @@ type Server struct {
 	tools   map[string]ToolHandler
 	in      io.Reader
 	out     io.Writer
+
+	clientMu sync.Mutex
+	client   mcpClient
+	connect  func(context.Context) (mcpClient, error)
+}
+
+// mcpClient is the subset of the SDK used by MCP tools.
+type mcpClient interface {
+	Navigate(context.Context, string) error
+	Back(context.Context) error
+	Forward(context.Context) error
+	Reload(context.Context) error
+	SnapshotWithOptions(context.Context, *protocol.SnapshotOptions) (string, error)
+	Click(context.Context, string) error
+	DoubleClick(context.Context, string) error
+	Fill(context.Context, string, string) error
+	TypeWithDelay(context.Context, string, string, int) error
+	Press(context.Context, string) error
+	Hover(context.Context, string) error
+	Scroll(context.Context, float64, float64) error
+	Focus(context.Context, string) error
+	Check(context.Context, string) error
+	Uncheck(context.Context, string) error
+	Select(context.Context, string, string) error
+	ScreenshotWithOptions(context.Context, *protocol.ScreenshotOptions) ([]byte, error)
+	GetText(context.Context, string) (string, error)
+	GetHTMLWithOptions(context.Context, string, *protocol.HTMLOptions) (string, error)
+	GetValue(context.Context, string) (string, error)
+	GetAttr(context.Context, string, string) (string, error)
+	URL(context.Context) (string, error)
+	Title(context.Context) (string, error)
+	IsVisible(context.Context, string) (bool, error)
+	IsEnabled(context.Context, string) (bool, error)
+	IsChecked(context.Context, string) (bool, error)
+	Eval(context.Context, string) (any, error)
+	WaitMS(context.Context, int) error
+	WaitForSelector(context.Context, string) error
+	WaitForText(context.Context, string) error
+	WaitForURL(context.Context, string) error
+	SetViewport(context.Context, int, int) error
+	SetGeolocation(context.Context, float64, float64, float64) error
+	SetOffline(context.Context, bool) error
+	SetHeaders(context.Context, map[string]string) error
+	GetCookies(context.Context) ([]protocol.Cookie, error)
+	SetCookie(context.Context, protocol.Cookie) error
+	ClearCookies(context.Context) error
+	NewTab(context.Context, string) (string, error)
+	CloseTab(context.Context, string) error
+	CloseSession(context.Context) error
 }
 
 // ToolHandler handles an MCP tool call.
@@ -39,6 +93,12 @@ func NewServer(logger *slog.Logger, session string) *Server {
 		tools:   make(map[string]ToolHandler),
 		in:      os.Stdin,
 		out:     os.Stdout,
+		connect: func(ctx context.Context) (mcpClient, error) {
+			if c, err := client.Connect(ctx, &client.Options{Session: session, Logger: logger}); err == nil {
+				return c, nil
+			}
+			return client.Open(ctx, &client.Options{Session: session, Logger: logger})
+		},
 	}
 
 	s.registerTools()
@@ -834,7 +894,7 @@ func (s *Server) handleToolCall(ctx context.Context, id any, msg map[string]any)
 		content = []map[string]any{
 			{
 				"type":     "image",
-				"data":     fmt.Sprintf("%x", v),
+				"data":     base64.StdEncoding.EncodeToString(v),
 				"mimeType": "image/png",
 			},
 		}
@@ -864,10 +924,40 @@ func toolArguments(v any) (json.RawMessage, error) {
 	return json.RawMessage(data), nil
 }
 
-// Tool handlers - these delegate to the daemon or browser
+// Tool handlers delegate to the SDK, which targets the configured daemon
+// session (or a direct browser when one is injected).
+
+func (s *Server) browserClient(ctx context.Context) (mcpClient, error) {
+	s.clientMu.Lock()
+	defer s.clientMu.Unlock()
+	if s.client != nil {
+		return s.client, nil
+	}
+	c, err := s.connect(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("connect browser session %q: %w", s.session, err)
+	}
+	s.client = c
+	return c, nil
+}
 
 func (s *Server) handleOpen(ctx context.Context, args json.RawMessage) (any, error) {
-	return "Browser opened. Use vibe_browser_navigate to go to a URL.", nil
+	var params struct {
+		URL string `json:"url"`
+	}
+	if err := json.Unmarshal(args, &params); err != nil {
+		return nil, err
+	}
+	c, err := s.browserClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if params.URL != "" {
+		if err := c.Navigate(ctx, params.URL); err != nil {
+			return nil, err
+		}
+	}
+	return "Browser opened", nil
 }
 
 func (s *Server) handleNavigate(ctx context.Context, args json.RawMessage) (any, error) {
@@ -877,23 +967,71 @@ func (s *Server) handleNavigate(ctx context.Context, args json.RawMessage) (any,
 	if err := json.Unmarshal(args, &params); err != nil {
 		return nil, err
 	}
+	c, err := s.browserClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.Navigate(ctx, params.URL); err != nil {
+		return nil, err
+	}
 	return fmt.Sprintf("Navigated to %s", params.URL), nil
 }
 
 func (s *Server) handleBack(ctx context.Context, args json.RawMessage) (any, error) {
+	c, err := s.browserClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.Back(ctx); err != nil {
+		return nil, err
+	}
 	return "Navigated back", nil
 }
 
 func (s *Server) handleForward(ctx context.Context, args json.RawMessage) (any, error) {
+	c, err := s.browserClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.Forward(ctx); err != nil {
+		return nil, err
+	}
 	return "Navigated forward", nil
 }
 
 func (s *Server) handleReload(ctx context.Context, args json.RawMessage) (any, error) {
+	c, err := s.browserClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.Reload(ctx); err != nil {
+		return nil, err
+	}
 	return "Page reloaded", nil
 }
 
 func (s *Server) handleSnapshot(ctx context.Context, args json.RawMessage) (any, error) {
-	return "Snapshot captured", nil
+	var params struct {
+		Interactive bool   `json:"interactive"`
+		Compact     bool   `json:"compact"`
+		Selector    string `json:"selector"`
+		Depth       int    `json:"depth"`
+		URLs        bool   `json:"urls"`
+	}
+	if err := json.Unmarshal(args, &params); err != nil {
+		return nil, err
+	}
+	c, err := s.browserClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return c.SnapshotWithOptions(ctx, &protocol.SnapshotOptions{
+		Interactive: params.Interactive,
+		Compact:     params.Compact,
+		Selector:    params.Selector,
+		Depth:       params.Depth,
+		URLs:        params.URLs,
+	})
 }
 
 func (s *Server) handleClick(ctx context.Context, args json.RawMessage) (any, error) {
@@ -901,6 +1039,13 @@ func (s *Server) handleClick(ctx context.Context, args json.RawMessage) (any, er
 		Selector string `json:"selector"`
 	}
 	if err := json.Unmarshal(args, &params); err != nil {
+		return nil, err
+	}
+	c, err := s.browserClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.Click(ctx, params.Selector); err != nil {
 		return nil, err
 	}
 	return fmt.Sprintf("Clicked %s", params.Selector), nil
@@ -911,6 +1056,13 @@ func (s *Server) handleDoubleClick(ctx context.Context, args json.RawMessage) (a
 		Selector string `json:"selector"`
 	}
 	if err := json.Unmarshal(args, &params); err != nil {
+		return nil, err
+	}
+	c, err := s.browserClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.DoubleClick(ctx, params.Selector); err != nil {
 		return nil, err
 	}
 	return fmt.Sprintf("Double-clicked %s", params.Selector), nil
@@ -924,6 +1076,13 @@ func (s *Server) handleFill(ctx context.Context, args json.RawMessage) (any, err
 	if err := json.Unmarshal(args, &params); err != nil {
 		return nil, err
 	}
+	c, err := s.browserClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.Fill(ctx, params.Selector, params.Value); err != nil {
+		return nil, err
+	}
 	return fmt.Sprintf("Filled %s with %q", params.Selector, params.Value), nil
 }
 
@@ -931,8 +1090,19 @@ func (s *Server) handleType(ctx context.Context, args json.RawMessage) (any, err
 	var params struct {
 		Selector string `json:"selector"`
 		Text     string `json:"text"`
+		Delay    int    `json:"delay"`
 	}
 	if err := json.Unmarshal(args, &params); err != nil {
+		return nil, err
+	}
+	if params.Delay == 0 {
+		params.Delay = 50
+	}
+	c, err := s.browserClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.TypeWithDelay(ctx, params.Selector, params.Text, params.Delay); err != nil {
 		return nil, err
 	}
 	return fmt.Sprintf("Typed %q into %s", params.Text, params.Selector), nil
@@ -945,6 +1115,13 @@ func (s *Server) handlePress(ctx context.Context, args json.RawMessage) (any, er
 	if err := json.Unmarshal(args, &params); err != nil {
 		return nil, err
 	}
+	c, err := s.browserClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.Press(ctx, params.Key); err != nil {
+		return nil, err
+	}
 	return fmt.Sprintf("Pressed %s", params.Key), nil
 }
 
@@ -955,10 +1132,31 @@ func (s *Server) handleHover(ctx context.Context, args json.RawMessage) (any, er
 	if err := json.Unmarshal(args, &params); err != nil {
 		return nil, err
 	}
+	c, err := s.browserClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.Hover(ctx, params.Selector); err != nil {
+		return nil, err
+	}
 	return fmt.Sprintf("Hovered over %s", params.Selector), nil
 }
 
 func (s *Server) handleScroll(ctx context.Context, args json.RawMessage) (any, error) {
+	var params struct {
+		DeltaX float64 `json:"deltaX"`
+		DeltaY float64 `json:"deltaY"`
+	}
+	if err := json.Unmarshal(args, &params); err != nil {
+		return nil, err
+	}
+	c, err := s.browserClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.Scroll(ctx, params.DeltaX, params.DeltaY); err != nil {
+		return nil, err
+	}
 	return "Scrolled", nil
 }
 
@@ -967,6 +1165,13 @@ func (s *Server) handleFocus(ctx context.Context, args json.RawMessage) (any, er
 		Selector string `json:"selector"`
 	}
 	if err := json.Unmarshal(args, &params); err != nil {
+		return nil, err
+	}
+	c, err := s.browserClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.Focus(ctx, params.Selector); err != nil {
 		return nil, err
 	}
 	return fmt.Sprintf("Focused %s", params.Selector), nil
@@ -979,6 +1184,13 @@ func (s *Server) handleCheck(ctx context.Context, args json.RawMessage) (any, er
 	if err := json.Unmarshal(args, &params); err != nil {
 		return nil, err
 	}
+	c, err := s.browserClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.Check(ctx, params.Selector); err != nil {
+		return nil, err
+	}
 	return fmt.Sprintf("Checked %s", params.Selector), nil
 }
 
@@ -987,6 +1199,13 @@ func (s *Server) handleUncheck(ctx context.Context, args json.RawMessage) (any, 
 		Selector string `json:"selector"`
 	}
 	if err := json.Unmarshal(args, &params); err != nil {
+		return nil, err
+	}
+	c, err := s.browserClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.Uncheck(ctx, params.Selector); err != nil {
 		return nil, err
 	}
 	return fmt.Sprintf("Unchecked %s", params.Selector), nil
@@ -1000,11 +1219,47 @@ func (s *Server) handleSelect(ctx context.Context, args json.RawMessage) (any, e
 	if err := json.Unmarshal(args, &params); err != nil {
 		return nil, err
 	}
+	c, err := s.browserClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.Select(ctx, params.Selector, params.Value); err != nil {
+		return nil, err
+	}
 	return fmt.Sprintf("Selected %q in %s", params.Value, params.Selector), nil
 }
 
 func (s *Server) handleScreenshot(ctx context.Context, args json.RawMessage) (any, error) {
-	return "Screenshot captured", nil
+	var params struct {
+		Format     string  `json:"format"`
+		Quality    int     `json:"quality"`
+		FullPage   bool    `json:"fullPage"`
+		Selector   string  `json:"selector"`
+		ClipX      float64 `json:"clipX"`
+		ClipY      float64 `json:"clipY"`
+		ClipWidth  float64 `json:"clipWidth"`
+		ClipHeight float64 `json:"clipHeight"`
+	}
+	if err := json.Unmarshal(args, &params); err != nil {
+		return nil, err
+	}
+	if params.Format == "" {
+		params.Format = "png"
+	}
+	c, err := s.browserClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return c.ScreenshotWithOptions(ctx, &protocol.ScreenshotOptions{
+		Format:     params.Format,
+		Quality:    params.Quality,
+		FullPage:   params.FullPage,
+		Selector:   params.Selector,
+		ClipX:      params.ClipX,
+		ClipY:      params.ClipY,
+		ClipWidth:  params.ClipWidth,
+		ClipHeight: params.ClipHeight,
+	})
 }
 
 func (s *Server) handleGetText(ctx context.Context, args json.RawMessage) (any, error) {
@@ -1014,11 +1269,34 @@ func (s *Server) handleGetText(ctx context.Context, args json.RawMessage) (any, 
 	if err := json.Unmarshal(args, &params); err != nil {
 		return nil, err
 	}
-	return fmt.Sprintf("Text from %s", params.Selector), nil
+	c, err := s.browserClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return c.GetText(ctx, params.Selector)
 }
 
 func (s *Server) handleGetHTML(ctx context.Context, args json.RawMessage) (any, error) {
-	return "HTML content", nil
+	var params struct {
+		Selector string `json:"selector"`
+		MaxBytes *int   `json:"maxBytes"`
+		MaxChars int    `json:"maxChars"`
+	}
+	if err := json.Unmarshal(args, &params); err != nil {
+		return nil, err
+	}
+	c, err := s.browserClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if params.MaxBytes == nil && params.MaxChars == 0 {
+		return c.GetHTMLWithOptions(ctx, params.Selector, nil)
+	}
+	opts := &protocol.HTMLOptions{MaxChars: params.MaxChars}
+	if params.MaxBytes != nil {
+		opts.MaxBytes = *params.MaxBytes
+	}
+	return c.GetHTMLWithOptions(ctx, params.Selector, opts)
 }
 
 func (s *Server) handleGetValue(ctx context.Context, args json.RawMessage) (any, error) {
@@ -1028,7 +1306,11 @@ func (s *Server) handleGetValue(ctx context.Context, args json.RawMessage) (any,
 	if err := json.Unmarshal(args, &params); err != nil {
 		return nil, err
 	}
-	return fmt.Sprintf("Value from %s", params.Selector), nil
+	c, err := s.browserClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return c.GetValue(ctx, params.Selector)
 }
 
 func (s *Server) handleGetAttr(ctx context.Context, args json.RawMessage) (any, error) {
@@ -1039,27 +1321,69 @@ func (s *Server) handleGetAttr(ctx context.Context, args json.RawMessage) (any, 
 	if err := json.Unmarshal(args, &params); err != nil {
 		return nil, err
 	}
-	return fmt.Sprintf("Attribute %s from %s", params.Attr, params.Selector), nil
+	c, err := s.browserClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return c.GetAttr(ctx, params.Selector, params.Attr)
 }
 
 func (s *Server) handleGetURL(ctx context.Context, args json.RawMessage) (any, error) {
-	return "about:blank", nil
+	c, err := s.browserClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return c.URL(ctx)
 }
 
 func (s *Server) handleGetTitle(ctx context.Context, args json.RawMessage) (any, error) {
-	return "", nil
+	c, err := s.browserClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return c.Title(ctx)
 }
 
 func (s *Server) handleIsVisible(ctx context.Context, args json.RawMessage) (any, error) {
-	return true, nil
+	var params struct {
+		Selector string `json:"selector"`
+	}
+	if err := json.Unmarshal(args, &params); err != nil {
+		return nil, err
+	}
+	c, err := s.browserClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return c.IsVisible(ctx, params.Selector)
 }
 
 func (s *Server) handleIsEnabled(ctx context.Context, args json.RawMessage) (any, error) {
-	return true, nil
+	var params struct {
+		Selector string `json:"selector"`
+	}
+	if err := json.Unmarshal(args, &params); err != nil {
+		return nil, err
+	}
+	c, err := s.browserClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return c.IsEnabled(ctx, params.Selector)
 }
 
 func (s *Server) handleIsChecked(ctx context.Context, args json.RawMessage) (any, error) {
-	return false, nil
+	var params struct {
+		Selector string `json:"selector"`
+	}
+	if err := json.Unmarshal(args, &params); err != nil {
+		return nil, err
+	}
+	c, err := s.browserClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return c.IsChecked(ctx, params.Selector)
 }
 
 func (s *Server) handleEval(ctx context.Context, args json.RawMessage) (any, error) {
@@ -1069,7 +1393,11 @@ func (s *Server) handleEval(ctx context.Context, args json.RawMessage) (any, err
 	if err := json.Unmarshal(args, &params); err != nil {
 		return nil, err
 	}
-	return fmt.Sprintf("Evaluated: %s", params.Expression), nil
+	c, err := s.browserClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return c.Eval(ctx, params.Expression)
 }
 
 func (s *Server) handleWaitMS(ctx context.Context, args json.RawMessage) (any, error) {
@@ -1077,6 +1405,13 @@ func (s *Server) handleWaitMS(ctx context.Context, args json.RawMessage) (any, e
 		MS int `json:"ms"`
 	}
 	if err := json.Unmarshal(args, &params); err != nil {
+		return nil, err
+	}
+	c, err := s.browserClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.WaitMS(ctx, params.MS); err != nil {
 		return nil, err
 	}
 	return fmt.Sprintf("Waited %d ms", params.MS), nil
@@ -1089,6 +1424,13 @@ func (s *Server) handleWaitForSelector(ctx context.Context, args json.RawMessage
 	if err := json.Unmarshal(args, &params); err != nil {
 		return nil, err
 	}
+	c, err := s.browserClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.WaitForSelector(ctx, params.Selector); err != nil {
+		return nil, err
+	}
 	return fmt.Sprintf("Found %s", params.Selector), nil
 }
 
@@ -1099,6 +1441,13 @@ func (s *Server) handleWaitForText(ctx context.Context, args json.RawMessage) (a
 	if err := json.Unmarshal(args, &params); err != nil {
 		return nil, err
 	}
+	c, err := s.browserClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.WaitForText(ctx, params.Text); err != nil {
+		return nil, err
+	}
 	return fmt.Sprintf("Found text %q", params.Text), nil
 }
 
@@ -1107,6 +1456,13 @@ func (s *Server) handleWaitForURL(ctx context.Context, args json.RawMessage) (an
 		URL string `json:"url"`
 	}
 	if err := json.Unmarshal(args, &params); err != nil {
+		return nil, err
+	}
+	c, err := s.browserClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.WaitForURL(ctx, params.URL); err != nil {
 		return nil, err
 	}
 	return fmt.Sprintf("URL matched %s", params.URL), nil
@@ -1120,10 +1476,35 @@ func (s *Server) handleSetViewport(ctx context.Context, args json.RawMessage) (a
 	if err := json.Unmarshal(args, &params); err != nil {
 		return nil, err
 	}
+	c, err := s.browserClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.SetViewport(ctx, params.Width, params.Height); err != nil {
+		return nil, err
+	}
 	return fmt.Sprintf("Viewport set to %dx%d", params.Width, params.Height), nil
 }
 
 func (s *Server) handleSetGeolocation(ctx context.Context, args json.RawMessage) (any, error) {
+	var params struct {
+		Latitude  float64 `json:"latitude"`
+		Longitude float64 `json:"longitude"`
+		Accuracy  float64 `json:"accuracy"`
+	}
+	if err := json.Unmarshal(args, &params); err != nil {
+		return nil, err
+	}
+	if params.Accuracy == 0 {
+		params.Accuracy = 100
+	}
+	c, err := s.browserClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.SetGeolocation(ctx, params.Latitude, params.Longitude, params.Accuracy); err != nil {
+		return nil, err
+	}
 	return "Geolocation set", nil
 }
 
@@ -1134,6 +1515,13 @@ func (s *Server) handleSetOffline(ctx context.Context, args json.RawMessage) (an
 	if err := json.Unmarshal(args, &params); err != nil {
 		return nil, err
 	}
+	c, err := s.browserClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.SetOffline(ctx, params.Offline); err != nil {
+		return nil, err
+	}
 	if params.Offline {
 		return "Offline mode enabled", nil
 	}
@@ -1141,26 +1529,71 @@ func (s *Server) handleSetOffline(ctx context.Context, args json.RawMessage) (an
 }
 
 func (s *Server) handleSetHeaders(ctx context.Context, args json.RawMessage) (any, error) {
+	var params struct {
+		Headers map[string]string `json:"headers"`
+	}
+	if err := json.Unmarshal(args, &params); err != nil {
+		return nil, err
+	}
+	c, err := s.browserClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.SetHeaders(ctx, params.Headers); err != nil {
+		return nil, err
+	}
 	return "Headers set", nil
 }
 
 func (s *Server) handleCookiesGet(ctx context.Context, args json.RawMessage) (any, error) {
-	return []any{}, nil
+	c, err := s.browserClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return c.GetCookies(ctx)
 }
 
 func (s *Server) handleCookiesSet(ctx context.Context, args json.RawMessage) (any, error) {
 	var params struct {
-		Name   string `json:"name"`
-		Value  string `json:"value"`
-		Domain string `json:"domain"`
+		Name     string  `json:"name"`
+		Value    string  `json:"value"`
+		Domain   string  `json:"domain"`
+		Path     string  `json:"path"`
+		Expires  float64 `json:"expires"`
+		HTTPOnly bool    `json:"httpOnly"`
+		Secure   bool    `json:"secure"`
+		SameSite string  `json:"sameSite"`
 	}
 	if err := json.Unmarshal(args, &params); err != nil {
+		return nil, err
+	}
+	c, err := s.browserClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.SetCookie(ctx, protocol.Cookie{
+		Name:     params.Name,
+		Value:    params.Value,
+		Domain:   params.Domain,
+		Path:     params.Path,
+		Expires:  params.Expires,
+		HTTPOnly: params.HTTPOnly,
+		Secure:   params.Secure,
+		SameSite: params.SameSite,
+	}); err != nil {
 		return nil, err
 	}
 	return fmt.Sprintf("Cookie %s set", params.Name), nil
 }
 
 func (s *Server) handleCookiesClear(ctx context.Context, args json.RawMessage) (any, error) {
+	c, err := s.browserClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.ClearCookies(ctx); err != nil {
+		return nil, err
+	}
 	return "Cookies cleared", nil
 }
 
@@ -1171,7 +1604,18 @@ func (s *Server) handleTabNew(ctx context.Context, args json.RawMessage) (any, e
 	if err := json.Unmarshal(args, &params); err != nil {
 		return nil, err
 	}
-	return fmt.Sprintf("New tab opened with URL %s", params.URL), nil
+	if params.URL == "" {
+		params.URL = "about:blank"
+	}
+	c, err := s.browserClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	id, err := c.NewTab(ctx, params.URL)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]string{"targetId": id}, nil
 }
 
 func (s *Server) handleTabClose(ctx context.Context, args json.RawMessage) (any, error) {
@@ -1181,17 +1625,34 @@ func (s *Server) handleTabClose(ctx context.Context, args json.RawMessage) (any,
 	if err := json.Unmarshal(args, &params); err != nil {
 		return nil, err
 	}
+	c, err := s.browserClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.CloseTab(ctx, params.TargetID); err != nil {
+		return nil, err
+	}
 	return fmt.Sprintf("Tab %s closed", params.TargetID), nil
 }
 
 func (s *Server) handleSession(ctx context.Context, args json.RawMessage) (any, error) {
 	return map[string]any{
 		"session": s.session,
-		"status":  "active",
+		"status":  "configured",
 	}, nil
 }
 
 func (s *Server) handleClose(ctx context.Context, args json.RawMessage) (any, error) {
+	c, err := s.browserClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.CloseSession(ctx); err != nil {
+		return nil, err
+	}
+	s.clientMu.Lock()
+	s.client = nil
+	s.clientMu.Unlock()
 	return "Browser closed", nil
 }
 

@@ -118,6 +118,36 @@ func TestOpenLaunchDefaultsHeadless(t *testing.T) {
 	assert.True(t, stub.launchOpts[0].Headless)
 }
 
+func TestOpenLaunchHeadlessDefaultsAndOverride(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts *Options
+		want bool
+	}{
+		{name: "launch options default headless", opts: &Options{Launch: &protocol.LaunchOptions{Proxy: "http://proxy"}}, want: true},
+		{name: "explicit headed", opts: &Options{HeadlessMode: boolPtr(false)}, want: false},
+		{name: "explicit headless", opts: &Options{HeadlessMode: boolPtr(true)}, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := stubOpenDeps(t)
+			defer stub.restore()
+			stub.launch = func(ctx context.Context, opts chrome.LaunchOptions, logger *slog.Logger) (chromeProcess, error) {
+				stub.launchOpts = append(stub.launchOpts, opts)
+				return &fakeChromeProcess{url: "ws://launched"}, nil
+			}
+			stub.connect = func(ctx context.Context, wsURL string, logger *slog.Logger) (*browser.Browser, error) {
+				return browser.New(newClientFakeCDP(), logger), nil
+			}
+			_, err := Open(context.Background(), tc.opts)
+			require.NoError(t, err)
+			require.Len(t, stub.launchOpts, 1)
+			assert.Equal(t, tc.want, stub.launchOpts[0].Headless)
+		})
+	}
+}
+
+func boolPtr(v bool) *bool { return &v }
+
 func TestOpenErrors(t *testing.T) {
 	t.Run("connect cdp url", func(t *testing.T) {
 		stub := stubOpenDeps(t)
@@ -198,9 +228,11 @@ func TestConnectAndDaemonMethods(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, c.IsConnected())
 	assert.Nil(t, c.Browser())
-	require.NoError(t, c.Close())
-
 	ctx := context.Background()
+	require.NoError(t, c.Close())
+	require.NoError(t, c.CloseSession(ctx))
+	assert.Contains(t, stub.Actions(), "close")
+
 	require.NoError(t, c.Navigate(ctx, "https://example.com"))
 	require.NoError(t, c.NavigateWith(ctx, "https://example.com/ready", "load"))
 	require.NoError(t, c.Click(ctx, "#button"))
@@ -418,6 +450,24 @@ func TestDaemonSendMalformedAndTimeout(t *testing.T) {
 	defer cancel()
 	_, err = c.daemonSend(ctx, clientConn2, "slow", nil)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
+}
+
+func TestDaemonSendUsesDefaultTimeout(t *testing.T) {
+	oldTimeout := daemonRequestTimeout
+	daemonRequestTimeout = 10 * time.Millisecond
+	t.Cleanup(func() { daemonRequestTimeout = oldTimeout })
+
+	c := &Client{}
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+	defer serverConn.Close()
+	go func() {
+		_, _ = bufio.NewReader(serverConn).ReadBytes('\n')
+	}()
+
+	_, err := c.daemonSend(context.Background(), clientConn, "slow", nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "timeout")
 }
 
 func TestDaemonCallRequiresDaemonClient(t *testing.T) {

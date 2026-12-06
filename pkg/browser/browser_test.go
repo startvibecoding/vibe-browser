@@ -776,6 +776,84 @@ func TestResolveElementBoxEmpty(t *testing.T) {
 	assert.Contains(t, err.Error(), "empty bounding box")
 }
 
+func TestBrowserClickUsesViewportCoordinatesAfterScrollIntoView(t *testing.T) {
+	f := newFakeCDP()
+	b := New(f, nil)
+	f.queue("Runtime.evaluate", runtimeResult(map[string]any{"x": 10, "y": 20, "width": 30, "height": 40}))
+
+	require.NoError(t, b.Click(context.Background(), "#below", nil))
+
+	var expression string
+	for _, call := range f.calls {
+		if call.method != "Runtime.evaluate" {
+			continue
+		}
+		params := call.params.(map[string]any)
+		expression, _ = params["expression"].(string)
+	}
+	assert.Contains(t, expression, "scrollIntoView")
+	assert.NotContains(t, expression, "window.scrollX")
+	for _, call := range f.calls {
+		if call.method == "Input.dispatchMouseEvent" {
+			params := call.params.(map[string]any)
+			assert.Equal(t, float64(25), params["x"])
+			assert.Equal(t, float64(40), params["y"])
+		}
+	}
+}
+
+func TestFormatAXTreeOptions(t *testing.T) {
+	nodes := []AXNode{
+		{NodeID: "root", Role: &AXValue{Value: "Root"}, ChildIDs: []string{"section"}},
+		{NodeID: "section", Role: &AXValue{Value: "section"}, ChildIDs: []string{"button"}},
+		{
+			NodeID: "button", Role: &AXValue{Value: "button"}, Name: &AXValue{Value: "Save"},
+			Properties: []AXProperty{{Name: "url", Value: AXValue{Value: "/save"}}},
+		},
+	}
+
+	got := formatAXTree(nodes, &protocol.SnapshotOptions{Compact: true, Depth: 1, URLs: true})
+	assert.Equal(t, "Root\nsection\n", got)
+
+	got = formatAXTree(nodes, &protocol.SnapshotOptions{Compact: true, URLs: true})
+	assert.Contains(t, got, "button Save [url:/save]")
+	assert.NotContains(t, got, "  ")
+}
+
+func TestFormatAXTreeTraversesIgnoredNodes(t *testing.T) {
+	nodes := []AXNode{
+		{NodeID: "root", Ignored: true, ChildIDs: []string{"button"}},
+		{NodeID: "button", Role: &AXValue{Value: "button"}, Name: &AXValue{Value: "Save"}},
+	}
+	assert.Contains(t, formatAXTree(nodes, nil), "button Save")
+}
+
+func TestBrowserSnapshotSelectorFiltersSubtree(t *testing.T) {
+	f := newFakeCDP()
+	b := New(f, nil)
+	f.queue("DOM.getDocument", `{"root":{"nodeId":1}}`)
+	f.queue("DOM.querySelector", `{"nodeId":2}`)
+	f.queue("DOM.describeNode", `{"node":{"backendNodeId":42}}`)
+	f.queue("Accessibility.getFullAXTree", `{"nodes":[{"nodeId":"root","backendDOMNodeId":1,"role":{"value":"Root"},"childIds":["main"]},{"nodeId":"main","backendDOMNodeId":42,"role":{"value":"main"},"childIds":["button"]},{"nodeId":"button","role":{"value":"button"},"name":{"value":"Save"}}]}`)
+
+	got, err := b.Snapshot(context.Background(), &protocol.SnapshotOptions{Selector: "main", Compact: true})
+	require.NoError(t, err)
+	assert.Equal(t, "main\n[1] button Save\n", got)
+}
+
+func TestAXSubtree(t *testing.T) {
+	nodes := []AXNode{
+		{NodeID: "root", ChildIDs: []string{"a", "b"}},
+		{NodeID: "a", ChildIDs: []string{"child"}},
+		{NodeID: "child"},
+		{NodeID: "b"},
+	}
+	subtree := axSubtree(nodes, "a")
+	require.Len(t, subtree, 2)
+	assert.Equal(t, "a", subtree[0].NodeID)
+	assert.Equal(t, "child", subtree[1].NodeID)
+}
+
 func TestWaitForSelectorTimeout(t *testing.T) {
 	f := newFakeCDP()
 	b := New(f, nil)
