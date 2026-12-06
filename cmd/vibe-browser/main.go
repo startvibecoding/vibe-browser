@@ -153,6 +153,7 @@ func run(ctx context.Context, argv []string) int {
 	var output string
 	var interactive bool
 	var compact bool
+	var locators bool
 	var width, height int
 	var scrollX, scrollY float64
 	var x, y, endX, endY float64
@@ -173,6 +174,7 @@ func run(ctx context.Context, argv []string) int {
 		fs.BoolVar(&interactive, "interactive", false, "Only show interactive elements")
 		fs.BoolVar(&interactive, "i", false, "Only show interactive elements")
 		fs.BoolVar(&compact, "compact", false, "Compact output")
+		fs.BoolVar(&locators, "locators", false, "Append stable loc=role:... locators to ref-bearing lines")
 	case "get":
 		// Max bytes for `get html` output. Defaults to the safe 50 KB cap so
 		// piping HTML to other tools cannot blow up downstream; pass 0 to
@@ -252,7 +254,7 @@ func run(ctx context.Context, argv []string) int {
 	case "select":
 		err = cmdSelect(ctx, cdpURL, session, headless, execPath, args, value)
 	case "snapshot":
-		err = cmdSnapshot(ctx, cdpURL, session, headless, execPath, interactive, compact)
+		err = cmdSnapshot(ctx, cdpURL, session, headless, execPath, interactive, compact, locators)
 	case "screenshot":
 		err = cmdScreenshot(ctx, cdpURL, session, headless, execPath, format, fullPage, output)
 	case "get":
@@ -323,7 +325,7 @@ Commands:
   check <selector>        Check a checkbox
   uncheck <selector>      Uncheck a checkbox
   select <selector>       Select option (--value required)
-  snapshot                Capture accessibility tree
+  snapshot                Capture accessibility tree (--locators adds stable locators)
   screenshot              Capture screenshot
   get <subcommand>        Get element properties (html supports --max-bytes)
   is <subcommand>         Check element state
@@ -374,10 +376,15 @@ Examples:
   # Connect to running browser
   vibe-browser open --cdp-url ws://127.0.0.1:9222/devtools/browser
 
-  # Take a snapshot
+  # Take a snapshot and act on a ref
   vibe-browser snapshot -i
+  vibe-browser click @3
 
-  # Click an element
+  # A snapshot with stable role/name locators
+  vibe-browser snapshot -i --locators
+  vibe-browser click 'loc=role:button[name="Save"]'
+
+  # Click by CSS selector
   vibe-browser click "button.submit"
 
   # Take a screenshot
@@ -680,7 +687,7 @@ func cmdSelect(ctx context.Context, cdpURL, session string, headless bool, execP
 	return b.Select(ctx, args[0], value)
 }
 
-func cmdSnapshot(ctx context.Context, cdpURL, session string, headless bool, execPath string, interactive, compact bool) error {
+func cmdSnapshot(ctx context.Context, cdpURL, session string, headless bool, execPath string, interactive, compact, locators bool) error {
 	b, err := connectBrowser(ctx, cdpURL, session, headless, execPath)
 	if err != nil {
 		return err
@@ -690,6 +697,7 @@ func cmdSnapshot(ctx context.Context, cdpURL, session string, headless bool, exe
 	opts := &protocol.SnapshotOptions{
 		Interactive: interactive,
 		Compact:     compact,
+		Locators:    locators,
 	}
 	tree, err := b.SnapshotWithOptions(ctx, opts)
 	if err != nil {

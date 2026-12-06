@@ -523,6 +523,7 @@ func (c *Client) SnapshotWithOptions(ctx context.Context, opts *protocol.Snapsho
 			extra["selector"] = opts.Selector
 			extra["depth"] = opts.Depth
 			extra["urls"] = opts.URLs
+			extra["locators"] = opts.Locators
 		}
 		return daemonValue[string](ctx, c, "snapshot", extra)
 	}

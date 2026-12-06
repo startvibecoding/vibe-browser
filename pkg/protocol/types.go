@@ -63,6 +63,10 @@ type SnapshotOptions struct {
 	Compact     bool   `json:"compact,omitempty"`
 	Depth       int    `json:"depth,omitempty"`
 	URLs        bool   `json:"urls,omitempty"`
+	// Locators appends a stable role/name locator to ref-bearing snapshot
+	// lines, e.g. `loc=role:button[name="Save"]`. The locator can be used
+	// directly by later commands without copying the short-lived ref.
+	Locators bool `json:"locators,omitempty"`
 }
 
 // DefaultHTMLMaxBytes is the soft cap applied to GetHTML results when no

@@ -57,6 +57,29 @@ Without a running daemon, CLI commands retain the legacy direct mode: they
 connect to a discovered browser or launch a short-lived one. Use `--cdp-url`
 when connecting directly to a long-lived browser you manage yourself.
 
+`snapshot` assigns a `[N]` ref to every interactive node. Use `@N` as the
+target in the next command; refs are invalidated by navigation/reload/tab
+changes and replaced by the next snapshot:
+
+```bash
+vibe-browser snapshot --interactive
+vibe-browser click @3
+vibe-browser get text @5
+```
+
+`snapshot --locators` also prints stable role/name locators that survive a
+re-snapshot:
+
+```bash
+vibe-browser snapshot --interactive --locators
+vibe-browser click 'loc=role:button[name="Save"]'
+```
+
+Selector-taking commands accept `@N`, plain CSS, strict `loc=css:...`,
+`xpath=...`, `loc=href:...`, and `loc=role:role[name="..."]`. Role/name
+locators resolve against the snapshot and then the live accessibility tree, and
+fail clearly when ambiguous.
+
 With `--interactive`, contenteditable rich-text editors (ProseMirror, Quill,
 …) are surfaced as `editor` nodes with an `[editable:…]` marker. If the page
 has no interactive elements, the command prints `(no interactive elements
@@ -92,7 +115,9 @@ vibe-browser reload
 ### Interaction
 
 ```bash
-vibe-browser click "button.submit"
+vibe-browser click @3                         # snapshot ref
+vibe-browser click "button.submit"            # CSS (first match)
+vibe-browser click "loc=css:button.submit"    # strict CSS (must be unique)
 vibe-browser dblclick "div.item"
 vibe-browser hover "a.link"
 vibe-browser fill "input[name=email]" --value "user@example.com"

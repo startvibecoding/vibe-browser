@@ -130,6 +130,29 @@ URL: https://example.com/login
   [6] link "Forgot password?"
 ```
 
+The `[N]` marker is a live target: use `@N` in the next command. Refs are
+assigned by the latest snapshot and cleared by navigation/reload/tab changes.
+If a ref is unknown, re-run `snapshot` — do not guess a CSS selector.
+
+```bash
+vibe-browser snapshot --interactive
+vibe-browser click @5
+vibe-browser get text @1
+```
+
+`--locators` also prints a stable `loc=role:...` locator when the role/name
+pair is unique, so the target can survive a re-snapshot:
+
+```bash
+vibe-browser snapshot --interactive --locators
+vibe-browser click 'loc=role:button[name="Continue"]'
+```
+
+All selector-taking commands also accept plain CSS, strict `loc=css:...`,
+`xpath=...`, `loc=href:...`, and `loc=role:role[name="..."]`. Role/name
+locators resolve against the snapshot then the live accessibility tree and
+fail clearly when ambiguous.
+
 With `--interactive`, contenteditable rich-text editors (ProseMirror, Quill,
 …) are surfaced as `editor` nodes with an `[editable:…]` marker. If the page
 has no interactive elements, the command prints `(no interactive elements
@@ -158,22 +181,33 @@ vibe-browser get title
 ## Interacting
 
 ```bash
-vibe-browser click "button"
+vibe-browser click @3                        # ref from the latest snapshot
+vibe-browser click "button"                  # CSS (first match)
+vibe-browser click "loc=css:button.submit"    # strict CSS (must be unique)
 vibe-browser dblclick "div.item"
 vibe-browser hover "a.link"
-vibe-browser focus "input"
-vibe-browser fill "input" --value "hello"
-vibe-browser type "input" " world"
+vibe-browser focus @4
+vibe-browser fill @4 --value "hello"
+vibe-browser type @4 " world"
 vibe-browser press Enter
-vibe-browser check "input[type=checkbox]"
-vibe-browser uncheck "input[type=checkbox]"
-vibe-browser select "select" --value "option1"
+vibe-browser check @5
+vibe-browser uncheck @5
+vibe-browser select @6 --value "option1"
 vibe-browser scroll --x 0 --y 500
+```
+
+When the same element will be targeted across several snapshots, use a stable
+locator instead of a ref:
+
+```bash
+vibe-browser click 'loc=role:button[name="Save"]'
+vibe-browser fill 'loc=role:textbox[name="Email"]' --value "user@example.com"
 ```
 
 ## Waiting
 
 ```bash
+vibe-browser wait selector @3            # ref or locator
 vibe-browser wait selector "div.loaded"  # until element appears
 vibe-browser wait ms 2000                # dumb wait (last resort)
 vibe-browser wait text "Success"         # until text appears

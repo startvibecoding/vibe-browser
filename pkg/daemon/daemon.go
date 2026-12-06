@@ -668,6 +668,9 @@ func (s *Server) executeCommand(ctx context.Context, action string, req map[stri
 		if urls, ok := req["urls"].(bool); ok {
 			opts.URLs = urls
 		}
+		if locators, ok := req["locators"].(bool); ok {
+			opts.Locators = locators
+		}
 		snapshot, err := s.browser.Snapshot(ctx, opts)
 		if err != nil {
 			return protocol.Response{Success: false, Error: err.Error()}

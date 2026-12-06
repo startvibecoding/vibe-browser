@@ -265,13 +265,17 @@ func (s *Server) handleListTools(id any) {
 		},
 		{
 			"name":        "vibe_browser_snapshot",
-			"description": "Capture an accessibility tree snapshot of the page. With interactive=true, contenteditable editors (e.g. ProseMirror) are surfaced as 'editor' nodes; if no interactive elements are found a marker is returned instead of an empty string.",
+			"description": "Capture an accessibility tree snapshot. Each interactive node gets a [N] ref that can be used as @N in later actions (e.g. click @3), plus optional stable loc=role:... locators with locators=true. With interactive=true, contenteditable editors are surfaced as 'editor' nodes; if no interactive elements are found a marker is returned instead of an empty string.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"interactive": map[string]any{
 						"type":        "boolean",
 						"description": "Only show interactive elements",
+					},
+					"locators": map[string]any{
+						"type":        "boolean",
+						"description": "Append stable role/name locators (loc=role:button[name=\"Save\"]) to ref-bearing lines",
 					},
 				},
 			},
@@ -284,7 +288,7 @@ func (s *Server) handleListTools(id any) {
 				"properties": map[string]any{
 					"selector": map[string]any{
 						"type":        "string",
-						"description": "CSS selector or ref ID from snapshot",
+						"description": "Target: @N snapshot ref, CSS selector, loc=css:..., loc=xpath:..., loc=href:..., or loc=role:role[name=\"...\"]",
 					},
 				},
 				"required": []string{"selector"},
@@ -298,7 +302,7 @@ func (s *Server) handleListTools(id any) {
 				"properties": map[string]any{
 					"selector": map[string]any{
 						"type":        "string",
-						"description": "CSS selector or ref ID",
+						"description": "Element target: @N snapshot ref, CSS selector, or loc=css:/xpath:/href:/role: locator",
 					},
 				},
 				"required": []string{"selector"},
@@ -312,7 +316,7 @@ func (s *Server) handleListTools(id any) {
 				"properties": map[string]any{
 					"selector": map[string]any{
 						"type":        "string",
-						"description": "CSS selector for the input",
+						"description": "Input target: @N ref, CSS selector, or loc=css:/xpath:/href:/role: locator",
 					},
 					"value": map[string]any{
 						"type":        "string",
@@ -330,7 +334,7 @@ func (s *Server) handleListTools(id any) {
 				"properties": map[string]any{
 					"selector": map[string]any{
 						"type":        "string",
-						"description": "CSS selector for the input",
+						"description": "Input target: @N ref, CSS selector, or loc=css:/xpath:/href:/role: locator",
 					},
 					"text": map[string]any{
 						"type":        "string",
@@ -366,7 +370,7 @@ func (s *Server) handleListTools(id any) {
 				"properties": map[string]any{
 					"selector": map[string]any{
 						"type":        "string",
-						"description": "CSS selector or ref ID",
+						"description": "Element target: @N snapshot ref, CSS selector, or loc=css:/xpath:/href:/role: locator",
 					},
 				},
 				"required": []string{"selector"},
@@ -397,7 +401,7 @@ func (s *Server) handleListTools(id any) {
 				"properties": map[string]any{
 					"selector": map[string]any{
 						"type":        "string",
-						"description": "CSS selector",
+						"description": "Element target: @N snapshot ref, CSS selector, or loc=css:/xpath:/href:/role: locator",
 					},
 				},
 				"required": []string{"selector"},
@@ -411,7 +415,7 @@ func (s *Server) handleListTools(id any) {
 				"properties": map[string]any{
 					"selector": map[string]any{
 						"type":        "string",
-						"description": "CSS selector for the checkbox",
+						"description": "Checkbox target: @N ref, CSS selector, or loc=css:/xpath:/href:/role: locator",
 					},
 				},
 				"required": []string{"selector"},
@@ -425,7 +429,7 @@ func (s *Server) handleListTools(id any) {
 				"properties": map[string]any{
 					"selector": map[string]any{
 						"type":        "string",
-						"description": "CSS selector for the checkbox",
+						"description": "Checkbox target: @N ref, CSS selector, or loc=css:/xpath:/href:/role: locator",
 					},
 				},
 				"required": []string{"selector"},
@@ -439,7 +443,7 @@ func (s *Server) handleListTools(id any) {
 				"properties": map[string]any{
 					"selector": map[string]any{
 						"type":        "string",
-						"description": "CSS selector for the select",
+						"description": "Select target: @N ref, CSS selector, or loc=css:/xpath:/href:/role: locator",
 					},
 					"value": map[string]any{
 						"type":        "string",
@@ -474,7 +478,7 @@ func (s *Server) handleListTools(id any) {
 				"properties": map[string]any{
 					"selector": map[string]any{
 						"type":        "string",
-						"description": "CSS selector",
+						"description": "Element target: @N snapshot ref, CSS selector, or loc=css:/xpath:/href:/role: locator",
 					},
 				},
 				"required": []string{"selector"},
@@ -488,7 +492,7 @@ func (s *Server) handleListTools(id any) {
 				"properties": map[string]any{
 					"selector": map[string]any{
 						"type":        "string",
-						"description": "CSS selector (optional, defaults to full page)",
+						"description": "Element target (optional, defaults to full page): @N ref, CSS selector, or loc=css:/xpath:/href:/role: locator",
 					},
 					"maxBytes": map[string]any{
 						"type":        "integer",
@@ -505,7 +509,7 @@ func (s *Server) handleListTools(id any) {
 				"properties": map[string]any{
 					"selector": map[string]any{
 						"type":        "string",
-						"description": "CSS selector",
+						"description": "Element target: @N snapshot ref, CSS selector, or loc=css:/xpath:/href:/role: locator",
 					},
 				},
 				"required": []string{"selector"},
@@ -519,7 +523,7 @@ func (s *Server) handleListTools(id any) {
 				"properties": map[string]any{
 					"selector": map[string]any{
 						"type":        "string",
-						"description": "CSS selector",
+						"description": "Element target: @N snapshot ref, CSS selector, or loc=css:/xpath:/href:/role: locator",
 					},
 					"attr": map[string]any{
 						"type":        "string",
@@ -553,7 +557,7 @@ func (s *Server) handleListTools(id any) {
 				"properties": map[string]any{
 					"selector": map[string]any{
 						"type":        "string",
-						"description": "CSS selector",
+						"description": "Element target: @N snapshot ref, CSS selector, or loc=css:/xpath:/href:/role: locator",
 					},
 				},
 				"required": []string{"selector"},
@@ -567,7 +571,7 @@ func (s *Server) handleListTools(id any) {
 				"properties": map[string]any{
 					"selector": map[string]any{
 						"type":        "string",
-						"description": "CSS selector",
+						"description": "Element target: @N snapshot ref, CSS selector, or loc=css:/xpath:/href:/role: locator",
 					},
 				},
 				"required": []string{"selector"},
@@ -581,7 +585,7 @@ func (s *Server) handleListTools(id any) {
 				"properties": map[string]any{
 					"selector": map[string]any{
 						"type":        "string",
-						"description": "CSS selector",
+						"description": "Element target: @N snapshot ref, CSS selector, or loc=css:/xpath:/href:/role: locator",
 					},
 				},
 				"required": []string{"selector"},
@@ -623,7 +627,7 @@ func (s *Server) handleListTools(id any) {
 				"properties": map[string]any{
 					"selector": map[string]any{
 						"type":        "string",
-						"description": "CSS selector to wait for",
+						"description": "Element target to wait for: @N ref, CSS selector, or loc=css:/xpath:/href:/role: locator",
 					},
 					"timeout": map[string]any{
 						"type":        "integer",
@@ -1017,6 +1021,7 @@ func (s *Server) handleSnapshot(ctx context.Context, args json.RawMessage) (any,
 		Selector    string `json:"selector"`
 		Depth       int    `json:"depth"`
 		URLs        bool   `json:"urls"`
+		Locators    bool   `json:"locators"`
 	}
 	if err := json.Unmarshal(args, &params); err != nil {
 		return nil, err
@@ -1031,6 +1036,7 @@ func (s *Server) handleSnapshot(ctx context.Context, args json.RawMessage) (any,
 		Selector:    params.Selector,
 		Depth:       params.Depth,
 		URLs:        params.URLs,
+		Locators:    params.Locators,
 	})
 }
 

@@ -339,7 +339,7 @@ func TestCommandOutputCommands(t *testing.T) {
 		withCommandBrowser(t, fake)
 
 		output, err := captureStdout(t, func() error {
-			return cmdSnapshot(ctx, "", "default", true, "", false, false)
+			return cmdSnapshot(ctx, "", "default", true, "", false, false, false)
 		})
 		require.NoError(t, err)
 		assert.Contains(t, output, "button Save")

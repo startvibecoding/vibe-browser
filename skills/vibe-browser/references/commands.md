@@ -20,6 +20,27 @@ vibe-browser forward                 # Go forward in history
 vibe-browser reload                  # Reload current page
 ```
 
+## Element targets
+
+Every command that takes a `<selector>` accepts the same target forms:
+
+```bash
+vibe-browser click @3                         # snapshot ref from the latest snapshot
+vibe-browser click "button.submit"            # plain CSS (first match, backward compatible)
+vibe-browser click "loc=css:button.submit"    # strict CSS: must match exactly one element
+vibe-browser click "xpath=//button[@id='go']"  # XPath
+vibe-browser click "loc=href:/login"          # anchor href
+vibe-browser click 'loc=role:button[name="Save"]'  # accessibility role + name
+```
+
+`@N` refs are assigned by `snapshot` and stay valid until the page changes or
+the next snapshot. They are ideal for the snapshot → act loop; locators are
+better when a target must stay stable across snapshots. A unique role/name
+locator is printed by `snapshot --locators`.
+
+Refs live in the daemon session. In direct mode, take a snapshot and use the
+ref in the same process/connection.
+
 ## Interaction
 
 ```bash
@@ -43,6 +64,7 @@ vibe-browser scroll --x <px> --y <px>  # Scroll page
 vibe-browser snapshot                # Full accessibility tree
 vibe-browser snapshot --interactive  # Interactive elements only
 vibe-browser snapshot --interactive --compact  # Compact mode
+vibe-browser snapshot --interactive --locators # Also print unique loc=role: locators
 vibe-browser get text <selector>     # Get element text
 vibe-browser get html <selector>     # Get element HTML (capped at 50 KB by default)
 vibe-browser get html <selector> --max-bytes 0       # Get full HTML, no truncation
@@ -78,7 +100,7 @@ vibe-browser is checked <selector>   # Check if checked
 
 ```bash
 vibe-browser wait ms <milliseconds>  # Wait for duration
-vibe-browser wait selector <selector>  # Wait for element
+vibe-browser wait selector <selector>  # Wait for element (CSS, @N, or locator)
 vibe-browser wait text <text>        # Wait for text
 vibe-browser wait url <pattern>      # Wait for URL
 ```

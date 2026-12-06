@@ -54,6 +54,14 @@ type Browser struct {
 	pageTarget    *Target
 	processKiller ProcessKiller // Function to kill the browser process
 	navigationMu  sync.Mutex
+
+	// refs holds the latest snapshot's [N] targets. Ref IDs are assigned by
+	// Snapshot and stay resolvable until the page changes or a new snapshot
+	// replaces them. This mirrors the snapshot/ref workflow used by agent
+	// browsers: read a snapshot, then act on @N instead of re-deriving a CSS
+	// selector.
+	refsMu sync.RWMutex
+	refs   map[int]snapshotRef
 }
 
 type runtimeEvalResult struct {
@@ -77,6 +85,7 @@ func New(client cdpClient, logger *slog.Logger) *Browser {
 	return &Browser{
 		cdp:    client,
 		logger: logger,
+		refs:   make(map[int]snapshotRef),
 	}
 }
 
@@ -301,6 +310,8 @@ func (b *Browser) Navigate(ctx context.Context, url string, opts *protocol.Navig
 }
 
 func (b *Browser) navigateLocked(ctx context.Context, url string, opts *protocol.NavigationOptions) error {
+	// Any navigation invalidates the snapshot's ref ids.
+	b.clearSnapshotRefs()
 	client := b.getClient()
 
 	// Enable Page domain first
@@ -442,6 +453,7 @@ func (b *Browser) waitForNetworkIdleLocked(ctx context.Context, timeout int) err
 
 // Reload reloads the current page.
 func (b *Browser) Reload(ctx context.Context) error {
+	b.clearSnapshotRefs()
 	client := b.getClient()
 	_, err := client.Send(ctx, "Page.reload", nil)
 	return err
@@ -449,6 +461,7 @@ func (b *Browser) Reload(ctx context.Context) error {
 
 // GoBack navigates back in history.
 func (b *Browser) GoBack(ctx context.Context) error {
+	b.clearSnapshotRefs()
 	client := b.getClient()
 	_, err := client.Send(ctx, "Page.goBack", nil)
 	return err
@@ -456,6 +469,7 @@ func (b *Browser) GoBack(ctx context.Context) error {
 
 // GoForward navigates forward in history.
 func (b *Browser) GoForward(ctx context.Context) error {
+	b.clearSnapshotRefs()
 	client := b.getClient()
 	_, err := client.Send(ctx, "Page.goForward", nil)
 	return err
@@ -537,15 +551,12 @@ func (b *Browser) DoubleClickAt(ctx context.Context, x, y float64) error {
 
 // Fill fills an input element with a value.
 func (b *Browser) Fill(ctx context.Context, selector string, value string) error {
-	// Focus the element
-	_, err := b.eval(ctx, fmt.Sprintf(`
-			(function() {
-				var el = document.querySelector(%q);
-				if (!el) throw new Error('Element not found: %s');
-				el.focus();
-				return true;
-			})()
-		`, selector, selector))
+	target, err := parseElementTarget(selector)
+	if err != nil {
+		return fmt.Errorf("fill focus: %w", err)
+	}
+	// Focus the element.
+	_, err = b.executeOnTarget(ctx, target, "this.focus(); return true;")
 	if err != nil {
 		return fmt.Errorf("fill focus: %w", err)
 	}
@@ -575,15 +586,12 @@ func (b *Browser) Fill(ctx context.Context, selector string, value string) error
 
 // Type types text character by character.
 func (b *Browser) Type(ctx context.Context, selector string, text string, delay int) error {
-	// Focus the element
-	_, err := b.eval(ctx, fmt.Sprintf(`
-			(function() {
-				var el = document.querySelector(%q);
-				if (!el) throw new Error('Element not found: %s');
-				el.focus();
-				return true;
-			})()
-		`, selector, selector))
+	target, err := parseElementTarget(selector)
+	if err != nil {
+		return fmt.Errorf("type focus: %w", err)
+	}
+	// Focus the element.
+	_, err = b.executeOnTarget(ctx, target, "this.focus(); return true;")
 	if err != nil {
 		return fmt.Errorf("type focus: %w", err)
 	}
@@ -696,54 +704,41 @@ func (b *Browser) ScrollAt(ctx context.Context, x, y, deltaX, deltaY float64) er
 
 // Focus focuses an element.
 func (b *Browser) Focus(ctx context.Context, selector string) error {
-	_, err := b.eval(ctx, fmt.Sprintf(`
-			(function() {
-				var el = document.querySelector(%q);
-				if (!el) throw new Error('Element not found: %s');
-				el.focus();
-				return true;
-			})()
-		`, selector, selector))
+	target, err := parseElementTarget(selector)
+	if err != nil {
+		return err
+	}
+	_, err = b.executeOnTarget(ctx, target, "this.focus(); return true;")
 	return err
 }
 
 // Check checks a checkbox element.
 func (b *Browser) Check(ctx context.Context, selector string) error {
-	_, err := b.eval(ctx, fmt.Sprintf(`
-			(function() {
-				var el = document.querySelector(%q);
-				if (!el) throw new Error('Element not found: %s');
-				if (!el.checked) el.click();
-				return true;
-			})()
-		`, selector, selector))
+	target, err := parseElementTarget(selector)
+	if err != nil {
+		return err
+	}
+	_, err = b.executeOnTarget(ctx, target, "if (!this.checked) this.click(); return true;")
 	return err
 }
 
 // Uncheck unchecks a checkbox element.
 func (b *Browser) Uncheck(ctx context.Context, selector string) error {
-	_, err := b.eval(ctx, fmt.Sprintf(`
-			(function() {
-				var el = document.querySelector(%q);
-				if (!el) throw new Error('Element not found: %s');
-				if (el.checked) el.click();
-				return true;
-			})()
-		`, selector, selector))
+	target, err := parseElementTarget(selector)
+	if err != nil {
+		return err
+	}
+	_, err = b.executeOnTarget(ctx, target, "if (this.checked) this.click(); return true;")
 	return err
 }
 
 // Select selects an option in a <select> element.
 func (b *Browser) Select(ctx context.Context, selector string, value string) error {
-	_, err := b.eval(ctx, fmt.Sprintf(`
-			(function() {
-				var el = document.querySelector(%q);
-				if (!el) throw new Error('Element not found: %s');
-				el.value = %q;
-				el.dispatchEvent(new Event('change', { bubbles: true }));
-				return true;
-			})()
-		`, selector, selector, value))
+	target, err := parseElementTarget(selector)
+	if err != nil {
+		return err
+	}
+	_, err = b.executeOnTarget(ctx, target, "this.value = "+jsString(value)+"; this.dispatchEvent(new Event('change', { bubbles: true })); return true;")
 	return err
 }
 
@@ -758,13 +753,11 @@ func (b *Browser) Eval(ctx context.Context, expression string) (any, error) {
 
 // GetText returns the text content of an element.
 func (b *Browser) GetText(ctx context.Context, selector string) (string, error) {
-	result, err := b.eval(ctx, fmt.Sprintf(`
-			(function() {
-				var el = document.querySelector(%q);
-				if (!el) throw new Error('Element not found: %s');
-				return el.innerText || el.textContent || '';
-			})()
-		`, selector, selector))
+	target, err := parseElementTarget(selector)
+	if err != nil {
+		return "", err
+	}
+	result, err := b.executeOnTarget(ctx, target, "return this.innerText || this.textContent || '';")
 	if err != nil {
 		return "", err
 	}
@@ -786,18 +779,17 @@ func (b *Browser) GetHTML(ctx context.Context, selector string) (string, error) 
 // truncation rules: a nil opts applies the 50 KB default, while a non-nil
 // opts with MaxBytes == 0 returns the full document untruncated.
 func (b *Browser) GetHTMLWithOptions(ctx context.Context, selector string, opts *protocol.HTMLOptions) (string, error) {
-	expr := "document.documentElement.outerHTML"
-	if selector != "" {
-		expr = fmt.Sprintf(`
-			(function() {
-				var el = document.querySelector(%q);
-				if (!el) throw new Error('Element not found: %s');
-				return el.outerHTML;
-			})()
-		`, selector, selector)
+	var result *runtimeEvalResult
+	var err error
+	if selector == "" {
+		result, err = b.eval(ctx, "document.documentElement.outerHTML")
+	} else {
+		target, parseErr := parseElementTarget(selector)
+		if parseErr != nil {
+			return "", parseErr
+		}
+		result, err = b.executeOnTarget(ctx, target, "return this.outerHTML;")
 	}
-
-	result, err := b.eval(ctx, expr)
 	if err != nil {
 		return "", err
 	}
@@ -891,13 +883,11 @@ func runeAlignedPrefix(s string, n int) string {
 
 // GetValue returns the value of an input element.
 func (b *Browser) GetValue(ctx context.Context, selector string) (string, error) {
-	result, err := b.eval(ctx, fmt.Sprintf(`
-			(function() {
-				var el = document.querySelector(%q);
-				if (!el) throw new Error('Element not found: %s');
-				return el.value || '';
-			})()
-		`, selector, selector))
+	target, err := parseElementTarget(selector)
+	if err != nil {
+		return "", err
+	}
+	result, err := b.executeOnTarget(ctx, target, "return this.value || '';")
 	if err != nil {
 		return "", err
 	}
@@ -906,13 +896,11 @@ func (b *Browser) GetValue(ctx context.Context, selector string) (string, error)
 
 // GetAttr returns an attribute value of an element.
 func (b *Browser) GetAttr(ctx context.Context, selector, attr string) (string, error) {
-	result, err := b.eval(ctx, fmt.Sprintf(`
-			(function() {
-				var el = document.querySelector(%q);
-				if (!el) throw new Error('Element not found: %s');
-				return el.getAttribute(%q) || '';
-			})()
-		`, selector, selector, attr))
+	target, err := parseElementTarget(selector)
+	if err != nil {
+		return "", err
+	}
+	result, err := b.executeOnTarget(ctx, target, "return this.getAttribute("+jsString(attr)+") || '';")
 	if err != nil {
 		return "", err
 	}
@@ -921,16 +909,16 @@ func (b *Browser) GetAttr(ctx context.Context, selector, attr string) (string, e
 
 // IsVisible checks if an element is visible.
 func (b *Browser) IsVisible(ctx context.Context, selector string) (bool, error) {
-	result, err := b.eval(ctx, fmt.Sprintf(`
-			(function() {
-				var el = document.querySelector(%q);
-				if (!el) return false;
-				var rect = el.getBoundingClientRect();
-				var style = window.getComputedStyle(el);
-				return rect.width > 0 && rect.height > 0 && 
-					   style.visibility !== 'hidden' && style.display !== 'none';
-			})()
-		`, selector))
+	target, err := parseElementTarget(selector)
+	if err != nil {
+		return false, err
+	}
+	result, err := b.executeOnTargetIfFound(ctx, target, `
+		var rect = this.getBoundingClientRect();
+		var style = window.getComputedStyle(this);
+		return rect.width > 0 && rect.height > 0 &&
+		       style.visibility !== 'hidden' && style.display !== 'none';
+	`)
 	if err != nil {
 		return false, err
 	}
@@ -939,13 +927,11 @@ func (b *Browser) IsVisible(ctx context.Context, selector string) (bool, error) 
 
 // IsEnabled checks if an element is enabled.
 func (b *Browser) IsEnabled(ctx context.Context, selector string) (bool, error) {
-	result, err := b.eval(ctx, fmt.Sprintf(`
-			(function() {
-				var el = document.querySelector(%q);
-				if (!el) return false;
-				return !el.disabled;
-			})()
-		`, selector))
+	target, err := parseElementTarget(selector)
+	if err != nil {
+		return false, err
+	}
+	result, err := b.executeOnTargetIfFound(ctx, target, "return !this.disabled;")
 	if err != nil {
 		return false, err
 	}
@@ -954,13 +940,11 @@ func (b *Browser) IsEnabled(ctx context.Context, selector string) (bool, error) 
 
 // IsChecked checks if a checkbox is checked.
 func (b *Browser) IsChecked(ctx context.Context, selector string) (bool, error) {
-	result, err := b.eval(ctx, fmt.Sprintf(`
-			(function() {
-				var el = document.querySelector(%q);
-				if (!el) return false;
-				return !!el.checked;
-			})()
-		`, selector))
+	target, err := parseElementTarget(selector)
+	if err != nil {
+		return false, err
+	}
+	result, err := b.executeOnTargetIfFound(ctx, target, "return !!this.checked;")
 	if err != nil {
 		return false, err
 	}
@@ -1058,27 +1042,16 @@ func (b *Browser) Snapshot(ctx context.Context, opts *protocol.SnapshotOptions) 
 		return "", err
 	}
 
-	// Optionally restrict the tree to the AX node backing a CSS selector.
+	// Optionally restrict the tree to the AX node backing a selector, ref, or
+	// stable locator.
 	rootID := ""
 	if opts != nil && opts.Selector != "" {
-		nodeID, err := b.resolveNodeID(ctx, opts.Selector)
+		backendNodeID, err := b.resolveBackendNodeID(ctx, opts.Selector)
 		if err != nil {
 			return "", fmt.Errorf("snapshot selector: %w", err)
 		}
-		descMsg, err := client.Send(ctx, "DOM.describeNode", map[string]any{"nodeId": nodeID})
-		if err != nil {
-			return "", fmt.Errorf("snapshot describe node: %w", err)
-		}
-		var desc struct {
-			Node struct {
-				BackendNodeID int `json:"backendNodeId"`
-			} `json:"node"`
-		}
-		if err := json.Unmarshal(descMsg.Result, &desc); err != nil {
-			return "", err
-		}
 		for _, node := range result.Nodes {
-			if node.BackendDOMNodeID == desc.Node.BackendNodeID {
+			if node.BackendDOMNodeID == backendNodeID {
 				rootID = node.NodeID
 				break
 			}
@@ -1089,8 +1062,11 @@ func (b *Browser) Snapshot(ctx context.Context, opts *protocol.SnapshotOptions) 
 		result.Nodes = axSubtree(result.Nodes, rootID)
 	}
 
-	// Build and format the tree
-	return formatAXTree(result.Nodes, opts), nil
+	// Build and format the tree. The ref map is stored so later commands can
+	// target @N without re-deriving a selector.
+	text, refs := formatAXTreeWithRefs(result.Nodes, opts)
+	b.setSnapshotRefs(refs)
+	return text, nil
 }
 
 func axSubtree(nodes []AXNode, rootID string) []AXNode {
@@ -1187,11 +1163,76 @@ func isInteractiveNode(node *AXNode, role string) bool {
 	return interactiveRoles[role] || editableState(node) != ""
 }
 
+// snapshotRef is the server-side record behind a snapshot's [N] marker.
+// It is intentionally small: agents need a stable way back to the node, not
+// another copy of the accessibility tree.
+type snapshotRef struct {
+	BackendNodeID int
+	Role          string
+	Name          string
+}
+
+func axRoleValue(node *AXNode) string {
+	if node.Role != nil && node.Role.Value != nil {
+		return fmt.Sprint(node.Role.Value)
+	}
+	return ""
+}
+
+func axNameValue(node *AXNode) string {
+	if node.Name != nil && node.Name.Value != nil {
+		return fmt.Sprint(node.Name.Value)
+	}
+	return ""
+}
+
+// axDisplayRole surfaces contenteditable containers as an explicit "editor"
+// role, because ProseMirror/Quill/TipTap usually expose a non-interactive role
+// such as "generic" or "section".
+func axDisplayRole(node *AXNode, role string) string {
+	if editableState(node) != "" && !interactiveRoles[role] {
+		return "editor"
+	}
+	return role
+}
+
+func validRoleLocatorRole(role string) bool {
+	if role == "" {
+		return false
+	}
+	for i, r := range role {
+		if i == 0 {
+			if !((r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z')) {
+				return false
+			}
+			continue
+		}
+		if !((r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' || r == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func roleLocatorKey(role, name string) string {
+	return role + "\x00" + name
+}
+
 // formatAXTree formats the accessibility tree into a readable string.
 func formatAXTree(nodes []AXNode, opts *protocol.SnapshotOptions) string {
+	text, _ := formatAXTreeWithRefs(nodes, opts)
+	return text
+}
+
+// formatAXTreeWithRefs formats the tree and returns the ref map that backs
+// the printed [N] markers. Snapshot stores this map on the Browser so later
+// commands can target `@N` directly.
+func formatAXTreeWithRefs(nodes []AXNode, opts *protocol.SnapshotOptions) (string, map[int]snapshotRef) {
 	if len(nodes) == 0 {
-		return "(empty page)"
+		return "(empty page)", map[int]snapshotRef{}
 	}
+
+	refs := make(map[int]snapshotRef)
 
 	nodeMap := make(map[string]*AXNode)
 	for i := range nodes {
@@ -1202,9 +1243,34 @@ func formatAXTree(nodes []AXNode, opts *protocol.SnapshotOptions) string {
 	compact := opts != nil && opts.Compact
 	maxDepth := 0
 	includeURLs := false
+	includeLocators := false
 	if opts != nil {
 		maxDepth = opts.Depth
 		includeURLs = opts.URLs
+		includeLocators = opts.Locators
+	}
+
+	// Stable locators must be unique. Count role/name pairs over the nodes
+	// that can receive a ref, then only print the locator when it identifies
+	// exactly one node.
+	locatorCounts := make(map[string]int)
+	if includeLocators {
+		for i := range nodes {
+			node := &nodes[i]
+			if node.Ignored {
+				continue
+			}
+			role := axRoleValue(node)
+			if !isInteractiveNode(node, role) {
+				continue
+			}
+			name := axNameValue(node)
+			displayRole := axDisplayRole(node, role)
+			if name == "" || strings.ContainsAny(name, "\r\n") || !validRoleLocatorRole(displayRole) {
+				continue
+			}
+			locatorCounts[roleLocatorKey(displayRole, name)]++
+		}
 	}
 
 	var sb strings.Builder
@@ -1222,15 +1288,8 @@ func formatAXTree(nodes []AXNode, opts *protocol.SnapshotOptions) string {
 			return
 		}
 
-		role := ""
-		if node.Role != nil && node.Role.Value != nil {
-			role = fmt.Sprint(node.Role.Value)
-		}
-
-		name := ""
-		if node.Name != nil && node.Name.Value != nil {
-			name = fmt.Sprint(node.Name.Value)
-		}
+		role := axRoleValue(node)
+		name := axNameValue(node)
 
 		interactiveNode := isInteractiveNode(node, role)
 
@@ -1247,20 +1306,23 @@ func formatAXTree(nodes []AXNode, opts *protocol.SnapshotOptions) string {
 			indent = ""
 		}
 
-		// Reference IDs make interactive elements targetable by agents.
+		// Contenteditable containers (ProseMirror, Quill, ...) usually have a
+		// non-interactive role such as "generic" or "section". Surface them as
+		// an explicit "editor" role so agents know this is a rich text input.
+		displayRole := axDisplayRole(node, role)
+		editable := editableState(node)
+
+		// Reference IDs make interactive elements targetable by agents. The
+		// map is what turns `@N` into a CDP backend node id later.
 		refID := ""
 		if interactiveNode {
 			refCounter++
 			refID = fmt.Sprintf("[%d]", refCounter)
-		}
-
-		// Contenteditable containers (ProseMirror, Quill, ...) usually have a
-		// non-interactive role such as "generic" or "section". Surface them as
-		// an explicit "editor" role so agents know this is a rich text input.
-		displayRole := role
-		editable := editableState(node)
-		if editable != "" && !interactiveRoles[role] {
-			displayRole = "editor"
+			refs[refCounter] = snapshotRef{
+				BackendNodeID: node.BackendDOMNodeID,
+				Role:          displayRole,
+				Name:          name,
+			}
 		}
 
 		line := indent
@@ -1295,6 +1357,11 @@ func formatAXTree(nodes []AXNode, opts *protocol.SnapshotOptions) string {
 		}
 		if editable != "" {
 			line += " [editable:" + editable + "]"
+		}
+		if refID != "" && includeLocators && name != "" && !strings.ContainsAny(name, "\r\n") && validRoleLocatorRole(displayRole) {
+			if locatorCounts[roleLocatorKey(displayRole, name)] == 1 {
+				line += " " + formatRoleLocator(displayRole, name)
+			}
 		}
 
 		sb.WriteString(line + "\n")
@@ -1334,10 +1401,10 @@ func formatAXTree(nodes []AXNode, opts *protocol.SnapshotOptions) string {
 		if rootCount == 0 {
 			rootCount = len(nodes)
 		}
-		return fmt.Sprintf("(no interactive elements found; page has %d top-level nodes, retry without interactive=true)", rootCount)
+		return fmt.Sprintf("(no interactive elements found; page has %d top-level nodes, retry without interactive=true)", rootCount), refs
 	}
 
-	return sb.String()
+	return sb.String(), refs
 }
 
 // resolveElementCenter returns the center coordinates of an element.
@@ -1352,20 +1419,20 @@ func (b *Browser) resolveElementCenter(ctx context.Context, selector string) (fl
 // resolveElementBox returns the viewport-space bounding box of an element,
 // scrolling it into view first so CDP Input commands receive usable coordinates.
 func (b *Browser) resolveElementBox(ctx context.Context, selector string) (float64, float64, float64, float64, error) {
-	result, err := b.eval(ctx, fmt.Sprintf(`
-		(function() {
-			var el = document.querySelector(%q);
-			if (!el) throw new Error('Element not found: %s');
-			el.scrollIntoView({block: 'center', inline: 'center'});
-			var rect = el.getBoundingClientRect();
-			return {
-				x: rect.x,
-				y: rect.y,
-				width: rect.width,
-				height: rect.height
-			};
-		})()
-	`, selector, selector))
+	target, err := parseElementTarget(selector)
+	if err != nil {
+		return 0, 0, 0, 0, err
+	}
+	result, err := b.executeOnTarget(ctx, target, `
+		this.scrollIntoView({block: 'center', inline: 'center'});
+		var rect = this.getBoundingClientRect();
+		return {
+			x: rect.x,
+			y: rect.y,
+			width: rect.width,
+			height: rect.height
+		};
+	`)
 	if err != nil {
 		return 0, 0, 0, 0, err
 	}
@@ -1374,19 +1441,19 @@ func (b *Browser) resolveElementBox(ctx context.Context, selector string) (float
 
 // resolveElementPageBox returns page-space coordinates for screenshot clips.
 func (b *Browser) resolveElementPageBox(ctx context.Context, selector string) (float64, float64, float64, float64, error) {
-	result, err := b.eval(ctx, fmt.Sprintf(`
-		(function() {
-			var el = document.querySelector(%q);
-			if (!el) throw new Error('Element not found: %s');
-			var rect = el.getBoundingClientRect();
-			return {
-				x: rect.x + window.scrollX,
-				y: rect.y + window.scrollY,
-				width: rect.width,
-				height: rect.height
-			};
-		})()
-	`, selector, selector))
+	target, err := parseElementTarget(selector)
+	if err != nil {
+		return 0, 0, 0, 0, err
+	}
+	result, err := b.executeOnTarget(ctx, target, `
+		var rect = this.getBoundingClientRect();
+		return {
+			x: rect.x + window.scrollX,
+			y: rect.y + window.scrollY,
+			width: rect.width,
+			height: rect.height
+		};
+	`)
 	if err != nil {
 		return 0, 0, 0, 0, err
 	}
@@ -1413,8 +1480,16 @@ func decodeElementBox(result *runtimeEvalResult, selector string) (float64, floa
 	return box.X, box.Y, box.Width, box.Height, nil
 }
 
-// resolveNodeID returns the DOM node ID for a selector.
+// resolveNodeID returns the DOM node ID for a CSS selector.
 func (b *Browser) resolveNodeID(ctx context.Context, selector string) (int, error) {
+	t, err := parseElementTarget(selector)
+	if err != nil {
+		return 0, err
+	}
+	if t.kind != targetCSS && t.kind != targetStrictCSS {
+		return 0, fmt.Errorf("resolveNodeID supports CSS selectors only: %s", selector)
+	}
+
 	client := b.getClient()
 
 	// First get the document
@@ -1435,7 +1510,7 @@ func (b *Browser) resolveNodeID(ctx context.Context, selector string) (int, erro
 	// Query selector
 	nodeMsg, err := client.Send(ctx, "DOM.querySelector", map[string]any{
 		"nodeId":   docResult.Root.NodeID,
-		"selector": selector,
+		"selector": t.value,
 	})
 	if err != nil {
 		return 0, err
@@ -1451,7 +1526,113 @@ func (b *Browser) resolveNodeID(ctx context.Context, selector string) (int, erro
 	if nodeResult.NodeID == 0 {
 		return 0, fmt.Errorf("element not found: %s", selector)
 	}
+
+	// A strict locator promises a unique target. Enforce that here too so
+	// `snapshot --selector loc=css:...` cannot silently pick the first match.
+	if t.kind == targetStrictCSS {
+		allMsg, err := client.Send(ctx, "DOM.querySelectorAll", map[string]any{
+			"nodeId":   docResult.Root.NodeID,
+			"selector": t.value,
+		})
+		if err != nil {
+			return 0, err
+		}
+		var all struct {
+			NodeIDs []int `json:"nodeIds"`
+		}
+		if err := json.Unmarshal(allMsg.Result, &all); err != nil {
+			return 0, err
+		}
+		if len(all.NodeIDs) != 1 {
+			return 0, fmt.Errorf("locator matched %d elements: %s", len(all.NodeIDs), selector)
+		}
+	}
+
 	return nodeResult.NodeID, nil
+}
+
+// resolveBackendNodeID resolves any supported selector form to a CDP backend
+// node id, which is the stable handle used by snapshots and refs.
+func (b *Browser) resolveBackendNodeID(ctx context.Context, selector string) (int, error) {
+	t, err := parseElementTarget(selector)
+	if err != nil {
+		return 0, err
+	}
+	if t.needsObject() {
+		return b.backendNodeIDForTarget(ctx, t)
+	}
+
+	client := b.getClient()
+	var nodeID int
+	switch t.kind {
+	case targetCSS, targetStrictCSS:
+		nodeID, err = b.resolveNodeID(ctx, selector)
+		if err != nil {
+			return 0, err
+		}
+	case targetXPath, targetHref:
+		lookup, err := t.lookupExpression()
+		if err != nil {
+			return 0, err
+		}
+		evalMsg, err := client.Send(ctx, "Runtime.evaluate", map[string]any{
+			"expression":    lookup,
+			"returnByValue": false,
+		})
+		if err != nil {
+			return 0, err
+		}
+		var evalResult struct {
+			Result struct {
+				ObjectID string `json:"objectId"`
+			} `json:"result"`
+			ExceptionDetails json.RawMessage `json:"exceptionDetails"`
+		}
+		if err := json.Unmarshal(evalMsg.Result, &evalResult); err != nil {
+			return 0, err
+		}
+		if evalResult.ExceptionDetails != nil {
+			return 0, fmt.Errorf("element lookup failed: %s", selector)
+		}
+		if evalResult.Result.ObjectID == "" {
+			return 0, fmt.Errorf("element not found: %s", selector)
+		}
+		requestMsg, err := client.Send(ctx, "DOM.requestNode", map[string]any{
+			"objectId": evalResult.Result.ObjectID,
+		})
+		if err != nil {
+			return 0, err
+		}
+		var requestResult struct {
+			NodeID int `json:"nodeId"`
+		}
+		if err := json.Unmarshal(requestMsg.Result, &requestResult); err != nil {
+			return 0, err
+		}
+		nodeID = requestResult.NodeID
+		if nodeID == 0 {
+			return 0, fmt.Errorf("element not found: %s", selector)
+		}
+	default:
+		return 0, fmt.Errorf("unsupported selector: %s", selector)
+	}
+
+	descMsg, err := client.Send(ctx, "DOM.describeNode", map[string]any{"nodeId": nodeID})
+	if err != nil {
+		return 0, err
+	}
+	var desc struct {
+		Node struct {
+			BackendNodeID int `json:"backendNodeId"`
+		} `json:"node"`
+	}
+	if err := json.Unmarshal(descMsg.Result, &desc); err != nil {
+		return 0, err
+	}
+	if desc.Node.BackendNodeID == 0 {
+		return 0, fmt.Errorf("element has no backend node id: %s", selector)
+	}
+	return desc.Node.BackendNodeID, nil
 }
 
 // SetViewport sets the browser viewport size.
@@ -1568,6 +1749,10 @@ func (b *Browser) WaitForSelector(ctx context.Context, selector string, timeout 
 	if timeout == 0 {
 		timeout = 30000
 	}
+	target, err := parseElementTarget(selector)
+	if err != nil {
+		return err
+	}
 
 	deadline := time.After(time.Duration(timeout) * time.Millisecond)
 	ticker := time.NewTicker(100 * time.Millisecond)
@@ -1580,30 +1765,7 @@ func (b *Browser) WaitForSelector(ctx context.Context, selector string, timeout 
 		case <-deadline:
 			return fmt.Errorf("waitForSelector: timeout waiting for %s", selector)
 		case <-ticker.C:
-			client := b.getClient()
-			msg, err := client.Send(ctx, "Runtime.evaluate", map[string]any{
-				"expression": fmt.Sprintf(`
-					(function() {
-						var el = document.querySelector(%q);
-						return el !== null;
-					})()
-				`, selector),
-				"returnByValue": true,
-			})
-			if err != nil {
-				continue
-			}
-
-			var result struct {
-				Result struct {
-					Value bool `json:"value"`
-				} `json:"result"`
-			}
-			if err := json.Unmarshal(msg.Result, &result); err != nil {
-				continue
-			}
-
-			if result.Result.Value {
+			if b.targetExists(ctx, target) {
 				return nil
 			}
 		}
@@ -1682,6 +1844,7 @@ func (b *Browser) WaitForURL(ctx context.Context, urlPattern string, timeout int
 
 // NewTab opens a new browser tab.
 func (b *Browser) NewTab(ctx context.Context, url string) (string, error) {
+	b.clearSnapshotRefs()
 	client := b.getClient()
 	msg, err := client.Send(ctx, "Target.createTarget", map[string]any{
 		"url": url,
@@ -1702,6 +1865,7 @@ func (b *Browser) NewTab(ctx context.Context, url string) (string, error) {
 
 // CloseTab closes a browser tab.
 func (b *Browser) CloseTab(ctx context.Context, targetID string) error {
+	b.clearSnapshotRefs()
 	client := b.getClient()
 	_, err := client.Send(ctx, "Target.closeTarget", map[string]any{
 		"targetId": targetID,

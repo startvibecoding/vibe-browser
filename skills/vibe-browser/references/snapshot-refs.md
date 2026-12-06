@@ -50,7 +50,23 @@ which can return hundreds of KB of HTML.
 vibe-browser snapshot --interactive --compact
 ```
 
-Removes empty structural nodes for cleaner output.
+Removes indentation for a denser tree.
+
+### Stable Locators
+
+```bash
+vibe-browser snapshot --interactive --locators
+```
+
+Appends a `loc=role:...` locator to ref-bearing lines when the role/name pair
+is unique in the snapshot:
+
+```
+[1] button Save loc=role:button[name="Save"]
+```
+
+The locator can be reused after the short-lived `[1]` ref is gone, as long as
+the element keeps the same role and name.
 
 ## Snapshot Output Format
 
@@ -67,39 +83,74 @@ URL: https://example.com/login
 ```
 
 Each element has:
-- Number in brackets `[N]` for reference
+- Number in brackets `[N]`; use `@N` to target it
 - Role (heading, button, textbox, link, etc.)
 - Name or label text
-- Additional attributes when relevant
+- Additional state when relevant
 
 ## Selecting Elements
 
-### By CSS Selector (Recommended)
+All selector-taking commands (`click`, `fill`, `get text`, `is visible`, `wait
+selector`, ...) accept the same target forms.
+
+### By Snapshot Ref (fastest for the snapshot → act loop)
 
 ```bash
-vibe-browser click "button.submit"
-vibe-browser fill "input[name=email]" "user@example.com"
-vibe-browser get text "h1.title"
+vibe-browser snapshot --interactive
+vibe-browser click @3
+vibe-browser fill @4 --value "user@example.com"
+vibe-browser get text @5
 ```
 
-### By Text Content
+`[N]` / `@N` / `ref=N` all refer to the same ref. Refs are assigned by the
+latest snapshot and are cleared by navigation, reload, back/forward, tab
+changes, or a new snapshot. An unknown ref fails with a message telling you to
+run `snapshot` again — it never silently falls back to a stale node.
+
+Refs live in the daemon session. In direct mode, take the snapshot and act on
+the ref in the same process/connection.
+
+### By CSS Selector
 
 ```bash
-vibe-browser click "button:has-text('Submit')"
-vibe-browser get text "p:has-text('Welcome')"
+vibe-browser click "button.submit"            # first match
+vibe-browser click "loc=css:button.submit"    # strict: exactly one match
+vibe-browser fill "input[name=email]" --value "user@example.com"
+```
+
+Use `loc=css:` when you want an honest error on duplicate matches. A bare CSS
+selector keeps the historical first-match behavior.
+
+### By XPath
+
+```bash
+vibe-browser click "xpath=//button[@id='go']"
+vibe-browser get text "loc=xpath://h1[@class='title']"
 ```
 
 ### By Role and Name
 
 ```bash
-vibe-browser click "button[aria-label='Close']"
-vibe-browser fill "input[placeholder='Search']" "query"
+vibe-browser click 'loc=role:button[name="Save"]'
+vibe-browser fill 'loc=role:textbox[name="Email"]' --value "user@example.com"
+```
+
+Role/name locators resolve against the current snapshot refs, then fall back to
+the live accessibility tree. They fail as ambiguous when more than one node
+matches, so they are safer than guessing a CSS path.
+
+### By Href
+
+```bash
+vibe-browser click "loc=href:/login"
+vibe-browser get text "loc=href:https://example.com/about"
 ```
 
 ## Best Practices
 
 1. **Always snapshot first** to see available elements
-2. **Use CSS selectors** over text matching for reliability
+2. **Prefer `@N` for the immediate next action**, and `loc=...` when the target
+   must survive a re-snapshot or page change
 3. **Re-snapshot after page changes** as refs become stale
 4. **Wait for elements** before interacting:
    ```bash
