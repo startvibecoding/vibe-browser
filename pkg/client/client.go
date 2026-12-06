@@ -85,6 +85,11 @@ type Client struct {
 	socketPath string
 	logger     *slog.Logger
 	mu         sync.Mutex
+	// commandMu serializes direct-mode SDK commands. Daemon mode already
+	// serializes commands in the daemon (one page per session); direct mode
+	// needs the same guarantee so concurrent callers cannot interleave a
+	// navigation with a click or replace a snapshot's @N refs mid-action.
+	commandMu sync.Mutex
 }
 
 type chromeProcess interface {
@@ -254,8 +259,19 @@ func Connect(ctx context.Context, opts *Options) (*Client, error) {
 }
 
 // Browser returns the underlying browser.Browser for direct CDP operations.
+//
+// Direct access bypasses the SDK's command serialization; if you call the
+// returned Browser from multiple goroutines, add your own synchronization.
 func (c *Client) Browser() *browser.Browser {
 	return c.browser
+}
+
+// lockCommand serializes a direct-mode command. Callers must invoke the
+// returned function when the command finishes. Daemon mode does not use this
+// lock: daemonCall already serializes requests over its single connection.
+func (c *Client) lockCommand() func() {
+	c.commandMu.Lock()
+	return c.commandMu.Unlock
 }
 
 // Navigate navigates to a URL.
@@ -263,6 +279,8 @@ func (c *Client) Navigate(ctx context.Context, url string) error {
 	if c.daemon {
 		return c.daemonExec(ctx, "navigate", map[string]any{"url": url})
 	}
+	unlock := c.lockCommand()
+	defer unlock()
 	return c.browser.Navigate(ctx, url, nil)
 }
 
@@ -271,6 +289,8 @@ func (c *Client) NavigateWith(ctx context.Context, url string, waitUntil string)
 	if c.daemon {
 		return c.daemonExec(ctx, "navigate", map[string]any{"url": url, "waitUntil": waitUntil})
 	}
+	unlock := c.lockCommand()
+	defer unlock()
 	return c.browser.Navigate(ctx, url, &protocol.NavigationOptions{
 		WaitUntil: waitUntil,
 	})
@@ -281,6 +301,8 @@ func (c *Client) URL(ctx context.Context) (string, error) {
 	if c.daemon {
 		return daemonValue[string](ctx, c, "get_url", nil)
 	}
+	unlock := c.lockCommand()
+	defer unlock()
 	return c.browser.GetURL(ctx)
 }
 
@@ -289,6 +311,8 @@ func (c *Client) Title(ctx context.Context) (string, error) {
 	if c.daemon {
 		return daemonValue[string](ctx, c, "get_title", nil)
 	}
+	unlock := c.lockCommand()
+	defer unlock()
 	return c.browser.GetTitle(ctx)
 }
 
@@ -297,6 +321,8 @@ func (c *Client) Click(ctx context.Context, selector string) error {
 	if c.daemon {
 		return c.daemonExec(ctx, "click", map[string]any{"selector": selector})
 	}
+	unlock := c.lockCommand()
+	defer unlock()
 	return c.browser.Click(ctx, selector, nil)
 }
 
@@ -305,6 +331,8 @@ func (c *Client) ClickAt(ctx context.Context, x, y float64) error {
 	if c.daemon {
 		return c.daemonExec(ctx, "click_at", map[string]any{"x": x, "y": y})
 	}
+	unlock := c.lockCommand()
+	defer unlock()
 	return c.browser.ClickAt(ctx, x, y, nil)
 }
 
@@ -312,6 +340,8 @@ func (c *Client) DoubleClick(ctx context.Context, selector string) error {
 	if c.daemon {
 		return c.daemonExec(ctx, "dblclick", map[string]any{"selector": selector})
 	}
+	unlock := c.lockCommand()
+	defer unlock()
 	return c.browser.DoubleClick(ctx, selector)
 }
 
@@ -320,6 +350,8 @@ func (c *Client) DoubleClickAt(ctx context.Context, x, y float64) error {
 	if c.daemon {
 		return c.daemonExec(ctx, "dblclick_at", map[string]any{"x": x, "y": y})
 	}
+	unlock := c.lockCommand()
+	defer unlock()
 	return c.browser.DoubleClickAt(ctx, x, y)
 }
 
@@ -327,6 +359,8 @@ func (c *Client) Fill(ctx context.Context, selector string, value string) error 
 	if c.daemon {
 		return c.daemonExec(ctx, "fill", map[string]any{"selector": selector, "value": value})
 	}
+	unlock := c.lockCommand()
+	defer unlock()
 	return c.browser.Fill(ctx, selector, value)
 }
 
@@ -340,6 +374,8 @@ func (c *Client) TypeWithDelay(ctx context.Context, selector string, text string
 	if c.daemon {
 		return c.daemonExec(ctx, "type", map[string]any{"selector": selector, "text": text, "delay": delay})
 	}
+	unlock := c.lockCommand()
+	defer unlock()
 	return c.browser.Type(ctx, selector, text, delay)
 }
 
@@ -348,6 +384,8 @@ func (c *Client) Press(ctx context.Context, key string) error {
 	if c.daemon {
 		return c.daemonExec(ctx, "press", map[string]any{"key": key})
 	}
+	unlock := c.lockCommand()
+	defer unlock()
 	return c.browser.Press(ctx, key)
 }
 
@@ -356,6 +394,8 @@ func (c *Client) Hover(ctx context.Context, selector string) error {
 	if c.daemon {
 		return c.daemonExec(ctx, "hover", map[string]any{"selector": selector})
 	}
+	unlock := c.lockCommand()
+	defer unlock()
 	return c.browser.Hover(ctx, selector)
 }
 
@@ -364,6 +404,8 @@ func (c *Client) MoveMouse(ctx context.Context, x, y float64) error {
 	if c.daemon {
 		return c.daemonExec(ctx, "move", map[string]any{"x": x, "y": y})
 	}
+	unlock := c.lockCommand()
+	defer unlock()
 	return c.browser.MoveMouse(ctx, x, y)
 }
 
@@ -372,6 +414,8 @@ func (c *Client) Drag(ctx context.Context, startX, startY, endX, endY float64, s
 	if c.daemon {
 		return c.daemonExec(ctx, "drag", map[string]any{"startX": startX, "startY": startY, "endX": endX, "endY": endY, "steps": steps})
 	}
+	unlock := c.lockCommand()
+	defer unlock()
 	return c.browser.Drag(ctx, startX, startY, endX, endY, steps)
 }
 
@@ -380,6 +424,8 @@ func (c *Client) ScrollAt(ctx context.Context, x, y, deltaX, deltaY float64) err
 	if c.daemon {
 		return c.daemonExec(ctx, "scroll_at", map[string]any{"x": x, "y": y, "deltaX": deltaX, "deltaY": deltaY})
 	}
+	unlock := c.lockCommand()
+	defer unlock()
 	return c.browser.ScrollAt(ctx, x, y, deltaX, deltaY)
 }
 
@@ -387,6 +433,8 @@ func (c *Client) Scroll(ctx context.Context, deltaX, deltaY float64) error {
 	if c.daemon {
 		return c.daemonExec(ctx, "scroll", map[string]any{"deltaX": deltaX, "deltaY": deltaY})
 	}
+	unlock := c.lockCommand()
+	defer unlock()
 	return c.browser.Scroll(ctx, deltaX, deltaY)
 }
 
@@ -395,6 +443,8 @@ func (c *Client) Focus(ctx context.Context, selector string) error {
 	if c.daemon {
 		return c.daemonExec(ctx, "focus", map[string]any{"selector": selector})
 	}
+	unlock := c.lockCommand()
+	defer unlock()
 	return c.browser.Focus(ctx, selector)
 }
 
@@ -403,6 +453,8 @@ func (c *Client) Check(ctx context.Context, selector string) error {
 	if c.daemon {
 		return c.daemonExec(ctx, "check", map[string]any{"selector": selector})
 	}
+	unlock := c.lockCommand()
+	defer unlock()
 	return c.browser.Check(ctx, selector)
 }
 
@@ -411,6 +463,8 @@ func (c *Client) Uncheck(ctx context.Context, selector string) error {
 	if c.daemon {
 		return c.daemonExec(ctx, "uncheck", map[string]any{"selector": selector})
 	}
+	unlock := c.lockCommand()
+	defer unlock()
 	return c.browser.Uncheck(ctx, selector)
 }
 
@@ -419,6 +473,8 @@ func (c *Client) Select(ctx context.Context, selector string, value string) erro
 	if c.daemon {
 		return c.daemonExec(ctx, "select", map[string]any{"selector": selector, "value": value})
 	}
+	unlock := c.lockCommand()
+	defer unlock()
 	return c.browser.Select(ctx, selector, value)
 }
 
@@ -427,6 +483,8 @@ func (c *Client) Eval(ctx context.Context, expression string) (any, error) {
 	if c.daemon {
 		return daemonValue[any](ctx, c, "eval", map[string]any{"expression": expression})
 	}
+	unlock := c.lockCommand()
+	defer unlock()
 	return c.browser.Eval(ctx, expression)
 }
 
@@ -435,6 +493,8 @@ func (c *Client) GetText(ctx context.Context, selector string) (string, error) {
 	if c.daemon {
 		return daemonValue[string](ctx, c, "get_text", map[string]any{"selector": selector})
 	}
+	unlock := c.lockCommand()
+	defer unlock()
 	return c.browser.GetText(ctx, selector)
 }
 
@@ -447,6 +507,8 @@ func (c *Client) GetHTML(ctx context.Context, selector string) (string, error) {
 		// Omit maxBytes so the daemon applies its safe default.
 		return daemonValue[string](ctx, c, "get_html", map[string]any{"selector": selector})
 	}
+	unlock := c.lockCommand()
+	defer unlock()
 	return c.browser.GetHTML(ctx, selector)
 }
 
@@ -462,6 +524,8 @@ func (c *Client) GetHTMLWithOptions(ctx context.Context, selector string, opts *
 		}
 		return daemonValue[string](ctx, c, "get_html", extra)
 	}
+	unlock := c.lockCommand()
+	defer unlock()
 	return c.browser.GetHTMLWithOptions(ctx, selector, opts)
 }
 
@@ -470,6 +534,8 @@ func (c *Client) GetValue(ctx context.Context, selector string) (string, error) 
 	if c.daemon {
 		return daemonValue[string](ctx, c, "get_value", map[string]any{"selector": selector})
 	}
+	unlock := c.lockCommand()
+	defer unlock()
 	return c.browser.GetValue(ctx, selector)
 }
 
@@ -478,6 +544,8 @@ func (c *Client) GetAttr(ctx context.Context, selector, attr string) (string, er
 	if c.daemon {
 		return daemonValue[string](ctx, c, "get_attr", map[string]any{"selector": selector, "attr": attr})
 	}
+	unlock := c.lockCommand()
+	defer unlock()
 	return c.browser.GetAttr(ctx, selector, attr)
 }
 
@@ -486,6 +554,8 @@ func (c *Client) IsVisible(ctx context.Context, selector string) (bool, error) {
 	if c.daemon {
 		return daemonValue[bool](ctx, c, "is_visible", map[string]any{"selector": selector})
 	}
+	unlock := c.lockCommand()
+	defer unlock()
 	return c.browser.IsVisible(ctx, selector)
 }
 
@@ -494,6 +564,8 @@ func (c *Client) IsEnabled(ctx context.Context, selector string) (bool, error) {
 	if c.daemon {
 		return daemonValue[bool](ctx, c, "is_enabled", map[string]any{"selector": selector})
 	}
+	unlock := c.lockCommand()
+	defer unlock()
 	return c.browser.IsEnabled(ctx, selector)
 }
 
@@ -502,6 +574,8 @@ func (c *Client) IsChecked(ctx context.Context, selector string) (bool, error) {
 	if c.daemon {
 		return daemonValue[bool](ctx, c, "is_checked", map[string]any{"selector": selector})
 	}
+	unlock := c.lockCommand()
+	defer unlock()
 	return c.browser.IsChecked(ctx, selector)
 }
 
@@ -510,6 +584,8 @@ func (c *Client) Snapshot(ctx context.Context) (string, error) {
 	if c.daemon {
 		return daemonValue[string](ctx, c, "snapshot", nil)
 	}
+	unlock := c.lockCommand()
+	defer unlock()
 	return c.browser.Snapshot(ctx, nil)
 }
 
@@ -527,6 +603,8 @@ func (c *Client) SnapshotWithOptions(ctx context.Context, opts *protocol.Snapsho
 		}
 		return daemonValue[string](ctx, c, "snapshot", extra)
 	}
+	unlock := c.lockCommand()
+	defer unlock()
 	return c.browser.Snapshot(ctx, opts)
 }
 
@@ -535,6 +613,8 @@ func (c *Client) Screenshot(ctx context.Context) ([]byte, error) {
 	if c.daemon {
 		return daemonScreenshot(ctx, c, nil)
 	}
+	unlock := c.lockCommand()
+	defer unlock()
 	return c.browser.Screenshot(ctx, nil)
 }
 
@@ -543,6 +623,8 @@ func (c *Client) ScreenshotWithOptions(ctx context.Context, opts *protocol.Scree
 	if c.daemon {
 		return daemonScreenshot(ctx, c, opts)
 	}
+	unlock := c.lockCommand()
+	defer unlock()
 	return c.browser.Screenshot(ctx, opts)
 }
 
@@ -551,6 +633,8 @@ func (c *Client) Reload(ctx context.Context) error {
 	if c.daemon {
 		return c.daemonExec(ctx, "reload", nil)
 	}
+	unlock := c.lockCommand()
+	defer unlock()
 	return c.browser.Reload(ctx)
 }
 
@@ -559,6 +643,8 @@ func (c *Client) Back(ctx context.Context) error {
 	if c.daemon {
 		return c.daemonExec(ctx, "back", nil)
 	}
+	unlock := c.lockCommand()
+	defer unlock()
 	return c.browser.GoBack(ctx)
 }
 
@@ -567,6 +653,8 @@ func (c *Client) Forward(ctx context.Context) error {
 	if c.daemon {
 		return c.daemonExec(ctx, "forward", nil)
 	}
+	unlock := c.lockCommand()
+	defer unlock()
 	return c.browser.GoForward(ctx)
 }
 
@@ -575,6 +663,8 @@ func (c *Client) WaitMS(ctx context.Context, ms int) error {
 	if c.daemon {
 		return c.daemonExec(ctx, "wait_ms", map[string]any{"ms": ms})
 	}
+	unlock := c.lockCommand()
+	defer unlock()
 	return c.browser.WaitMS(ctx, ms)
 }
 
@@ -583,6 +673,8 @@ func (c *Client) WaitForSelector(ctx context.Context, selector string) error {
 	if c.daemon {
 		return c.daemonExec(ctx, "wait_for_selector", map[string]any{"selector": selector})
 	}
+	unlock := c.lockCommand()
+	defer unlock()
 	return c.browser.WaitForSelector(ctx, selector, 0)
 }
 
@@ -591,6 +683,8 @@ func (c *Client) WaitForText(ctx context.Context, text string) error {
 	if c.daemon {
 		return c.daemonExec(ctx, "wait_for_text", map[string]any{"text": text})
 	}
+	unlock := c.lockCommand()
+	defer unlock()
 	return c.browser.WaitForText(ctx, text, 0)
 }
 
@@ -599,6 +693,8 @@ func (c *Client) WaitForURL(ctx context.Context, urlPattern string) error {
 	if c.daemon {
 		return c.daemonExec(ctx, "wait_for_url", map[string]any{"url": urlPattern})
 	}
+	unlock := c.lockCommand()
+	defer unlock()
 	return c.browser.WaitForURL(ctx, urlPattern, 0)
 }
 
@@ -607,6 +703,8 @@ func (c *Client) SetViewport(ctx context.Context, width, height int) error {
 	if c.daemon {
 		return c.daemonExec(ctx, "set_viewport", map[string]any{"width": width, "height": height})
 	}
+	unlock := c.lockCommand()
+	defer unlock()
 	return c.browser.SetViewport(ctx, width, height, 1.0)
 }
 
@@ -615,6 +713,8 @@ func (c *Client) SetGeolocation(ctx context.Context, lat, lng, accuracy float64)
 	if c.daemon {
 		return c.daemonExec(ctx, "set_geolocation", map[string]any{"latitude": lat, "longitude": lng, "accuracy": accuracy})
 	}
+	unlock := c.lockCommand()
+	defer unlock()
 	return c.browser.SetGeolocation(ctx, lat, lng, accuracy)
 }
 
@@ -623,6 +723,8 @@ func (c *Client) SetOffline(ctx context.Context, offline bool) error {
 	if c.daemon {
 		return c.daemonExec(ctx, "set_offline", map[string]any{"offline": offline})
 	}
+	unlock := c.lockCommand()
+	defer unlock()
 	return c.browser.SetOffline(ctx, offline)
 }
 
@@ -631,6 +733,8 @@ func (c *Client) SetHeaders(ctx context.Context, headers map[string]string) erro
 	if c.daemon {
 		return c.daemonExec(ctx, "set_headers", map[string]any{"headers": headers})
 	}
+	unlock := c.lockCommand()
+	defer unlock()
 	return c.browser.SetHeaders(ctx, headers)
 }
 
@@ -639,6 +743,8 @@ func (c *Client) GetCookies(ctx context.Context) ([]protocol.Cookie, error) {
 	if c.daemon {
 		return daemonValue[[]protocol.Cookie](ctx, c, "cookies_get", nil)
 	}
+	unlock := c.lockCommand()
+	defer unlock()
 	return c.browser.GetCookies(ctx)
 }
 
@@ -647,6 +753,8 @@ func (c *Client) SetCookie(ctx context.Context, cookie protocol.Cookie) error {
 	if c.daemon {
 		return c.daemonExec(ctx, "cookies_set", map[string]any{"cookie": cookie})
 	}
+	unlock := c.lockCommand()
+	defer unlock()
 	return c.browser.SetCookie(ctx, cookie)
 }
 
@@ -655,6 +763,8 @@ func (c *Client) ClearCookies(ctx context.Context) error {
 	if c.daemon {
 		return c.daemonExec(ctx, "cookies_clear", nil)
 	}
+	unlock := c.lockCommand()
+	defer unlock()
 	return c.browser.ClearCookies(ctx)
 }
 
@@ -669,6 +779,8 @@ func (c *Client) NewTab(ctx context.Context, url string) (string, error) {
 		}
 		return result.TargetID, nil
 	}
+	unlock := c.lockCommand()
+	defer unlock()
 	return c.browser.NewTab(ctx, url)
 }
 
@@ -677,6 +789,8 @@ func (c *Client) CloseTab(ctx context.Context, targetID string) error {
 	if c.daemon {
 		return c.daemonExec(ctx, "tab_close", map[string]any{"targetId": targetID})
 	}
+	unlock := c.lockCommand()
+	defer unlock()
 	return c.browser.CloseTab(ctx, targetID)
 }
 
@@ -687,6 +801,8 @@ func (c *Client) Close() error {
 		return nil
 	}
 	if c.browser != nil {
+		unlock := c.lockCommand()
+		defer unlock()
 		return c.browser.Close()
 	}
 	return nil

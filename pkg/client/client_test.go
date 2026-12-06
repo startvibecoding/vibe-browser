@@ -829,3 +829,58 @@ func clientRuntimeResult(value any) string {
 	})
 	return string(data)
 }
+
+type blockingCDP struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingCDP) Send(ctx context.Context, method string, params any) (*cdp.Message, error) {
+	select {
+	case b.entered <- struct{}{}:
+	default:
+	}
+	select {
+	case <-b.release:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return &cdp.Message{Result: json.RawMessage(`{"result":{"value":"ok"}}`)}, nil
+}
+func (b *blockingCDP) Events() <-chan cdp.Event { return make(chan cdp.Event) }
+func (b *blockingCDP) Close() error             { return nil }
+func (b *blockingCDP) IsConnected() bool        { return true }
+
+func TestDirectModeSerializesCommands(t *testing.T) {
+	fake := &blockingCDP{
+		entered: make(chan struct{}, 2),
+		release: make(chan struct{}),
+	}
+	c := &Client{browser: browser.New(fake, nil)}
+	ctx := context.Background()
+
+	done := make(chan error, 2)
+	go func() { _, err := c.Eval(ctx, "1"); done <- err }()
+	select {
+	case <-fake.entered:
+	case <-time.After(time.Second):
+		t.Fatal("first command never reached CDP")
+	}
+
+	go func() { _, err := c.Eval(ctx, "2"); done <- err }()
+	select {
+	case <-fake.entered:
+		t.Fatal("second command entered CDP while the first held the command lock")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(fake.release)
+	for i := 0; i < 2; i++ {
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		case <-time.After(time.Second):
+			t.Fatal("command did not finish")
+		}
+	}
+}
