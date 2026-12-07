@@ -22,12 +22,13 @@ import (
 )
 
 type fakeCDP struct {
-	responses map[string][]json.RawMessage
-	calls     []fakeCall
-	events    chan cdp.Event
-	connected bool
-	closeErr  error
-	sendErr   error
+	navigationEvents []cdp.Event
+	responses        map[string][]json.RawMessage
+	calls            []fakeCall
+	events           chan cdp.Event
+	connected        bool
+	closeErr         error
+	sendErr          error
 }
 
 type fakeCall struct {
@@ -48,6 +49,11 @@ func (f *fakeCDP) queue(method string, result string) {
 }
 
 func (f *fakeCDP) Send(ctx context.Context, method string, params any) (*cdp.Message, error) {
+	if method == "Page.navigate" {
+		for _, event := range f.navigationEvents {
+			f.events <- event
+		}
+	}
 	f.calls = append(f.calls, fakeCall{method: method, params: params})
 	if f.sendErr != nil {
 		return nil, f.sendErr
@@ -165,7 +171,8 @@ func TestBrowserNavigationAndWaitForLoad(t *testing.T) {
 	f := newFakeCDP()
 	b := New(f, nil)
 	f.queue("Page.enable", `{}`)
-	f.queue("Page.navigate", `{}`)
+	f.queue("Page.navigate", `{"loaderId":"new","frameId":"main"}`)
+	f.navigationEvents = []cdp.Event{{Method: "Page.lifecycleEvent", Params: json.RawMessage(`{"loaderId":"new","frameId":"main","name":"load"}`)}}
 	f.queue("Page.enable", `{}`)
 	f.events <- cdp.Event{Method: "Page.loadEventFired"}
 
@@ -176,8 +183,8 @@ func TestBrowserNavigationAndWaitForLoad(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, f.calls, 3)
 	assert.Equal(t, "Page.enable", f.calls[0].method)
-	assert.Equal(t, "Page.navigate", f.calls[1].method)
-	assert.Equal(t, "Page.enable", f.calls[2].method)
+	assert.Equal(t, "Page.setLifecycleEventsEnabled", f.calls[1].method)
+	assert.Equal(t, "Page.navigate", f.calls[2].method)
 }
 
 func TestBrowserNavigationErrorText(t *testing.T) {
@@ -216,6 +223,7 @@ func TestConnectToCDPCreatesPageWhenMissing(t *testing.T) {
 		case "/json/list":
 			return browserJSONResponse(200, `[{"id":"worker-1","type":"service_worker"}]`), nil
 		case "/json/new":
+			require.Equal(t, http.MethodPut, r.Method)
 			return browserJSONResponse(200, `{"id":"page-2","type":"page","webSocketDebuggerUrl":"ws://created"}`), nil
 		default:
 			t.Fatalf("unexpected path %s", r.URL.Path)
@@ -460,8 +468,12 @@ func TestBrowserPageSettingsCookiesAndTabs(t *testing.T) {
 	assert.Equal(t, "target-1", target)
 	require.NoError(t, b.CloseTab(ctx, target))
 	require.NoError(t, b.Reload(ctx))
+	f.queue("Page.getNavigationHistory", `{"currentIndex":1,"entries":[{"id":12},{"id":34}]}`)
+	f.queue("Page.getNavigationHistory", `{"currentIndex":0,"entries":[{"id":12},{"id":34}]}`)
 	require.NoError(t, b.GoBack(ctx))
+	assert.Equal(t, fakeCall{"Page.navigateToHistoryEntry", map[string]any{"entryId": 12}}, f.calls[len(f.calls)-1])
 	require.NoError(t, b.GoForward(ctx))
+	assert.Equal(t, fakeCall{"Page.navigateToHistoryEntry", map[string]any{"entryId": 34}}, f.calls[len(f.calls)-1])
 }
 
 func TestBrowserWaitHelpers(t *testing.T) {
@@ -727,20 +739,21 @@ func TestWaitForLoadVariants(t *testing.T) {
 	t.Run("domcontentloaded", func(t *testing.T) {
 		f := newFakeCDP()
 		b := New(f, nil)
-		f.queue("Page.enable", `{}`)
-		f.events <- cdp.Event{Method: "Page.domContentEventFired"}
-		require.NoError(t, b.waitForLoad(context.Background(), "domcontentloaded", 100))
+		f.queue("Page.navigate", `{"loaderId":"new","frameId":"main"}`)
+		f.navigationEvents = []cdp.Event{{Method: "Page.lifecycleEvent", Params: json.RawMessage(`{"loaderId":"old","frameId":"main","name":"DOMContentLoaded"}`)}}
+		require.ErrorIs(t, b.Navigate(context.Background(), "about:blank", &protocol.NavigationOptions{WaitUntil: "domcontentloaded", Timeout: 20}), context.DeadlineExceeded)
 	})
 
 	t.Run("networkidle", func(t *testing.T) {
 		f := newFakeCDP()
 		b := New(f, nil)
-		f.queue("Network.enable", `{}`)
-		require.NoError(t, b.waitForLoad(context.Background(), "networkidle", 1000))
+		f.queue("Page.navigate", `{"loaderId":"new","frameId":"main"}`)
+		f.navigationEvents = []cdp.Event{{Method: "Page.lifecycleEvent", Params: json.RawMessage(`{"loaderId":"new","frameId":"main","name":"networkIdle"}`)}}
+		require.NoError(t, b.Navigate(context.Background(), "about:blank", &protocol.NavigationOptions{WaitUntil: "networkidle", Timeout: 100}))
 	})
 
 	t.Run("unknown state", func(t *testing.T) {
-		require.NoError(t, bWithFake().waitForLoad(context.Background(), "commit", 100))
+		require.NoError(t, bWithFake().Navigate(context.Background(), "about:blank", &protocol.NavigationOptions{WaitUntil: "commit"}))
 	})
 }
 
@@ -864,15 +877,15 @@ func TestWaitForSelectorTimeout(t *testing.T) {
 	assert.Contains(t, err.Error(), "timeout")
 }
 
-func TestWaitForNetworkIdleCountsRequests(t *testing.T) {
-	f := newFakeCDP()
-	b := New(f, nil)
-	f.queue("Network.enable", `{}`)
-	go func() {
-		f.events <- cdp.Event{Method: "Network.requestWillBeSent"}
-		f.events <- cdp.Event{Method: "Network.loadingFinished"}
-	}()
-	require.NoError(t, b.waitForNetworkIdle(context.Background(), 1000))
+func TestConnectToExplicitPage(t *testing.T) {
+	const endpoint = "wss://example.test/devtools/page/second?token=test"
+	defer stubBrowserConnect(t, func(ctx context.Context, wsURL string, logger *slog.Logger) (cdpClient, error) {
+		require.Equal(t, endpoint, wsURL)
+		return newFakeCDP(), nil
+	})()
+	b, err := ConnectToCDP(context.Background(), endpoint, nil)
+	require.NoError(t, err)
+	assert.Equal(t, "second", b.pageTarget.ID)
 }
 
 func TestWaitMSCompletes(t *testing.T) {

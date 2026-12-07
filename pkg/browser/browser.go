@@ -110,6 +110,15 @@ func ConnectToCDP(ctx context.Context, wsURL string, logger *slog.Logger) (*Brow
 
 // connectToPage finds a page target and connects to it.
 func (b *Browser) connectToPage(ctx context.Context) error {
+	if endpoint, err := url.Parse(b.browserURL); err == nil && strings.Contains(endpoint.Path, "/devtools/page/") {
+		page, err := connectCDP(ctx, b.browserURL, b.logger)
+		if err != nil {
+			return err
+		}
+		b.pageCDP = page
+		b.pageTarget = &Target{ID: endpoint.Path[strings.LastIndex(endpoint.Path, "/")+1:], Type: "page", WebBrowserDebuggerURL: b.browserURL}
+		return nil
+	}
 	// Get the host:port from the browser URL
 	host, port := extractHostPort(b.browserURL)
 
@@ -150,7 +159,7 @@ func (b *Browser) connectToPage(ctx context.Context) error {
 // createTarget creates a new page target.
 func (b *Browser) createTarget(ctx context.Context, host string, port int) (*Target, error) {
 	url := fmt.Sprintf("http://%s:%d/json/new?about:blank", host, port)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("create target: %w", err)
 	}
@@ -320,135 +329,74 @@ func (b *Browser) navigateLocked(ctx context.Context, url string, opts *protocol
 		return fmt.Errorf("navigate: enable Page: %w", err)
 	}
 
-	params := map[string]any{"url": url}
-
+	var eventName string
 	if opts != nil {
-		if opts.WaitUntil != "" {
-			params["waitUntil"] = opts.WaitUntil
+		switch opts.WaitUntil {
+		case "load":
+			eventName = "load"
+		case "domcontentloaded":
+			eventName = "DOMContentLoaded"
+		case "networkidle":
+			eventName = "networkIdle"
 		}
-		if opts.Timeout > 0 {
-			params["timeout"] = opts.Timeout
+	}
+	if eventName != "" {
+		timeout := opts.Timeout
+		if timeout == 0 {
+			timeout = 30000
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(timeout)*time.Millisecond)
+		defer cancel()
+		events := client.Events()
+		for range len(events) {
+			select {
+			case <-events:
+			default:
+			}
+		}
+		if _, err := client.Send(ctx, "Page.setLifecycleEventsEnabled", map[string]any{"enabled": true}); err != nil {
+			return err
 		}
 	}
 
-	msg, err := client.Send(ctx, "Page.navigate", params)
+	msg, err := client.Send(ctx, "Page.navigate", map[string]any{"url": url})
 	if err != nil {
 		return fmt.Errorf("navigate: %w", err)
 	}
 
 	// Check for error response in the result
 	var result struct {
+		FrameID   string `json:"frameId"`
+		LoaderID  string `json:"loaderId"`
 		ErrorText string `json:"errorText"`
 	}
-	if err := json.Unmarshal(msg.Result, &result); err == nil && result.ErrorText != "" {
+	if err := json.Unmarshal(msg.Result, &result); err != nil {
+		return err
+	}
+	if result.ErrorText != "" {
 		return fmt.Errorf("navigate: %s", result.ErrorText)
 	}
 
 	// Wait for load if requested
-	if opts != nil && opts.WaitUntil != "" {
-		return b.waitForLoadLocked(ctx, opts.WaitUntil, opts.Timeout)
+	if eventName != "" && result.LoaderID != "" {
+		for {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case event := <-client.Events():
+				if event.Method != "Page.lifecycleEvent" {
+					continue
+				}
+				var lifecycle struct{ Name, FrameID, LoaderID string }
+				if json.Unmarshal(event.Params, &lifecycle) == nil && lifecycle.Name == eventName && lifecycle.FrameID == result.FrameID && lifecycle.LoaderID == result.LoaderID {
+					return nil
+				}
+			}
+		}
 	}
 
 	return nil
-}
-
-// waitForLoad waits for a specific load state.
-func (b *Browser) waitForLoad(ctx context.Context, state string, timeout int) error {
-	b.navigationMu.Lock()
-	defer b.navigationMu.Unlock()
-	return b.waitForLoadLocked(ctx, state, timeout)
-}
-
-func (b *Browser) waitForLoadLocked(ctx context.Context, state string, timeout int) error {
-	client := b.getClient()
-
-	if timeout == 0 {
-		timeout = 30000
-	}
-
-	waitCtx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Millisecond)
-	defer cancel()
-
-	switch state {
-	case "load":
-		_, err := client.Send(waitCtx, "Page.enable", nil)
-		if err != nil {
-			return err
-		}
-		// Wait for Page.loadEventFired
-		for {
-			select {
-			case <-waitCtx.Done():
-				return waitCtx.Err()
-			case evt := <-client.Events():
-				if evt.Method == "Page.loadEventFired" {
-					return nil
-				}
-			}
-		}
-	case "domcontentloaded":
-		_, err := client.Send(waitCtx, "Page.enable", nil)
-		if err != nil {
-			return err
-		}
-		for {
-			select {
-			case <-waitCtx.Done():
-				return waitCtx.Err()
-			case evt := <-client.Events():
-				if evt.Method == "Page.domContentEventFired" {
-					return nil
-				}
-			}
-		}
-	case "networkidle":
-		return b.waitForNetworkIdleLocked(waitCtx, timeout)
-	default:
-		return nil
-	}
-}
-
-// waitForNetworkIdle waits until there are no more than 0 network connections for 500ms.
-func (b *Browser) waitForNetworkIdle(ctx context.Context, timeout int) error {
-	b.navigationMu.Lock()
-	defer b.navigationMu.Unlock()
-	return b.waitForNetworkIdleLocked(ctx, timeout)
-}
-
-func (b *Browser) waitForNetworkIdleLocked(ctx context.Context, timeout int) error {
-	client := b.getClient()
-
-	_, err := client.Send(ctx, "Network.enable", nil)
-	if err != nil {
-		return err
-	}
-
-	pending := 0
-	idleTimer := time.NewTimer(500 * time.Millisecond)
-	defer idleTimer.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case evt := <-client.Events():
-			switch evt.Method {
-			case "Network.requestWillBeSent":
-				pending++
-				idleTimer.Reset(500 * time.Millisecond)
-			case "Network.loadingFinished", "Network.loadingFailed":
-				pending--
-				if pending <= 0 {
-					pending = 0
-					idleTimer.Reset(500 * time.Millisecond)
-				}
-			}
-		case <-idleTimer.C:
-			if pending == 0 {
-				return nil
-			}
-		}
-	}
 }
 
 // Reload reloads the current page.
@@ -461,17 +409,35 @@ func (b *Browser) Reload(ctx context.Context) error {
 
 // GoBack navigates back in history.
 func (b *Browser) GoBack(ctx context.Context) error {
-	b.clearSnapshotRefs()
-	client := b.getClient()
-	_, err := client.Send(ctx, "Page.goBack", nil)
-	return err
+	return b.navigateHistory(ctx, -1)
 }
 
 // GoForward navigates forward in history.
 func (b *Browser) GoForward(ctx context.Context) error {
-	b.clearSnapshotRefs()
+	return b.navigateHistory(ctx, 1)
+}
+
+func (b *Browser) navigateHistory(ctx context.Context, offset int) error {
+	b.navigationMu.Lock()
+	defer b.navigationMu.Unlock()
 	client := b.getClient()
-	_, err := client.Send(ctx, "Page.goForward", nil)
+	msg, err := client.Send(ctx, "Page.getNavigationHistory", nil)
+	if err != nil {
+		return err
+	}
+	var history struct {
+		CurrentIndex int
+		Entries      []struct{ ID int }
+	}
+	if err := json.Unmarshal(msg.Result, &history); err != nil {
+		return err
+	}
+	index := history.CurrentIndex + offset
+	if index < 0 || index >= len(history.Entries) {
+		return fmt.Errorf("no history entry in requested direction")
+	}
+	b.clearSnapshotRefs()
+	_, err = client.Send(ctx, "Page.navigateToHistoryEntry", map[string]any{"entryId": history.Entries[index].ID})
 	return err
 }
 

@@ -174,7 +174,7 @@ npm-publish-all: npm-version npm-packages
 	@for d in npm/packages/*/; do \
 		if [ -f "$$d/package.json" ]; then \
 			echo "  Publishing $$(basename $$d)..."; \
-			cd "$$d" && npm publish --tag latest --access public && cd - > /dev/null; \
+			(cd "$$d" && npm publish --tag latest --access public) || exit 1; \
 		fi; \
 	done
 	@echo "Publishing main package..."
@@ -188,7 +188,7 @@ npm-publish-pre:
 	@for d in npm/packages/*/; do \
 		if [ -f "$$d/package.json" ]; then \
 			echo "  Publishing $$(basename $$d)..."; \
-			cd "$$d" && npm publish --tag next --access public && cd - > /dev/null; \
+			(cd "$$d" && npm publish --tag next --access public) || exit 1; \
 		fi; \
 	done
 	@echo "Publishing main package (pre-release)..."

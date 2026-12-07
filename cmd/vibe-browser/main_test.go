@@ -139,14 +139,14 @@ func TestCommandNavigationOutputsCurrentURL(t *testing.T) {
 			run: func(ctx context.Context) error {
 				return cmdBack(ctx, "", "default", true, "")
 			},
-			call: "Page.goBack",
+			call: "Page.navigateToHistoryEntry",
 		},
 		{
 			name: "forward",
 			run: func(ctx context.Context) error {
 				return cmdForward(ctx, "", "default", true, "")
 			},
-			call: "Page.goForward",
+			call: "Page.navigateToHistoryEntry",
 		},
 	}
 
@@ -154,6 +154,7 @@ func TestCommandNavigationOutputsCurrentURL(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			fake := newCmdFakeCDP()
 			fake.queue("Page.navigate", `{}`)
+			fake.queue("Page.getNavigationHistory", `{"currentIndex":1,"entries":[{"id":1},{"id":2},{"id":3}]}`)
 			fake.queue("Runtime.evaluate", cmdRuntimeResult("https://example.com/current"))
 			withCommandBrowser(t, fake)
 

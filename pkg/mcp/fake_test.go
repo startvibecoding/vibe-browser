@@ -7,6 +7,7 @@ import (
 )
 
 type fakeMCPClient struct {
+	timeout int
 	mcpClient
 	calls          []string
 	navigateURL    string
@@ -99,13 +100,17 @@ func (f *fakeMCPClient) Eval(_ context.Context, expression string) (any, error) 
 	return 42, f.record("eval:" + expression)
 }
 func (f *fakeMCPClient) WaitMS(_ context.Context, ms int) error { return f.record("wait_ms") }
-func (f *fakeMCPClient) WaitForSelector(_ context.Context, selector string) error {
+func (f *fakeMCPClient) Close() error                           { return f.record("disconnect") }
+func (f *fakeMCPClient) WaitForSelectorWithTimeout(_ context.Context, selector string, timeout int) error {
+	f.timeout = timeout
 	return f.record("wait_for_selector:" + selector)
 }
-func (f *fakeMCPClient) WaitForText(_ context.Context, text string) error {
+func (f *fakeMCPClient) WaitForTextWithTimeout(_ context.Context, text string, timeout int) error {
+	f.timeout = timeout
 	return f.record("wait_for_text:" + text)
 }
-func (f *fakeMCPClient) WaitForURL(_ context.Context, url string) error {
+func (f *fakeMCPClient) WaitForURLWithTimeout(_ context.Context, url string, timeout int) error {
+	f.timeout = timeout
 	return f.record("wait_for_url:" + url)
 }
 func (f *fakeMCPClient) SetViewport(_ context.Context, width, height int) error {

@@ -484,6 +484,8 @@ func TestDirectClientMethods(t *testing.T) {
 	f.queue("Page.navigate", `{}`)
 	f.queue("Page.navigate", `{}`)
 	f.events <- cdp.Event{Method: "Page.loadEventFired"}
+	f.queue("Page.getNavigationHistory", `{"currentIndex":1,"entries":[{"id":1},{"id":2}]}`)
+	f.queue("Page.getNavigationHistory", `{"currentIndex":0,"entries":[{"id":1},{"id":2}]}`)
 	f.queue("Runtime.evaluate", clientRuntimeResult("https://example.com"))
 	f.queue("Runtime.evaluate", clientRuntimeResult("Example"))
 	f.queue("Runtime.evaluate", clientRuntimeResult(map[string]any{"x": 1, "y": 2, "width": 10, "height": 20}))

@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"strings"
 	"sync"
@@ -63,9 +64,9 @@ type mcpClient interface {
 	IsChecked(context.Context, string) (bool, error)
 	Eval(context.Context, string) (any, error)
 	WaitMS(context.Context, int) error
-	WaitForSelector(context.Context, string) error
-	WaitForText(context.Context, string) error
-	WaitForURL(context.Context, string) error
+	WaitForSelectorWithTimeout(context.Context, string, int) error
+	WaitForTextWithTimeout(context.Context, string, int) error
+	WaitForURLWithTimeout(context.Context, string, int) error
 	SetViewport(context.Context, int, int) error
 	SetGeolocation(context.Context, float64, float64, float64) error
 	SetOffline(context.Context, bool) error
@@ -76,6 +77,7 @@ type mcpClient interface {
 	NewTab(context.Context, string) (string, error)
 	CloseTab(context.Context, string) error
 	CloseSession(context.Context) error
+	Close() error
 }
 
 // ToolHandler handles an MCP tool call.
@@ -154,6 +156,12 @@ func (s *Server) registerTools() {
 
 // Run starts the MCP server, reading from stdin and writing to stdout.
 func (s *Server) Run(ctx context.Context) error {
+	defer func() {
+		if s.client != nil {
+			s.client.Close()
+			s.client = nil
+		}
+	}()
 	scanner := bufio.NewScanner(s.in)
 	scanner.Buffer(make([]byte, 1024*1024), 1024*1024)
 
@@ -899,7 +907,7 @@ func (s *Server) handleToolCall(ctx context.Context, id any, msg map[string]any)
 			{
 				"type":     "image",
 				"data":     base64.StdEncoding.EncodeToString(v),
-				"mimeType": "image/png",
+				"mimeType": http.DetectContentType(v),
 			},
 		}
 	default:
@@ -1425,6 +1433,7 @@ func (s *Server) handleWaitMS(ctx context.Context, args json.RawMessage) (any, e
 
 func (s *Server) handleWaitForSelector(ctx context.Context, args json.RawMessage) (any, error) {
 	var params struct {
+		Timeout  int    `json:"timeout"`
 		Selector string `json:"selector"`
 	}
 	if err := json.Unmarshal(args, &params); err != nil {
@@ -1434,7 +1443,7 @@ func (s *Server) handleWaitForSelector(ctx context.Context, args json.RawMessage
 	if err != nil {
 		return nil, err
 	}
-	if err := c.WaitForSelector(ctx, params.Selector); err != nil {
+	if err := c.WaitForSelectorWithTimeout(ctx, params.Selector, params.Timeout); err != nil {
 		return nil, err
 	}
 	return fmt.Sprintf("Found %s", params.Selector), nil
@@ -1442,7 +1451,8 @@ func (s *Server) handleWaitForSelector(ctx context.Context, args json.RawMessage
 
 func (s *Server) handleWaitForText(ctx context.Context, args json.RawMessage) (any, error) {
 	var params struct {
-		Text string `json:"text"`
+		Timeout int    `json:"timeout"`
+		Text    string `json:"text"`
 	}
 	if err := json.Unmarshal(args, &params); err != nil {
 		return nil, err
@@ -1451,7 +1461,7 @@ func (s *Server) handleWaitForText(ctx context.Context, args json.RawMessage) (a
 	if err != nil {
 		return nil, err
 	}
-	if err := c.WaitForText(ctx, params.Text); err != nil {
+	if err := c.WaitForTextWithTimeout(ctx, params.Text, params.Timeout); err != nil {
 		return nil, err
 	}
 	return fmt.Sprintf("Found text %q", params.Text), nil
@@ -1459,7 +1469,8 @@ func (s *Server) handleWaitForText(ctx context.Context, args json.RawMessage) (a
 
 func (s *Server) handleWaitForURL(ctx context.Context, args json.RawMessage) (any, error) {
 	var params struct {
-		URL string `json:"url"`
+		Timeout int    `json:"timeout"`
+		URL     string `json:"url"`
 	}
 	if err := json.Unmarshal(args, &params); err != nil {
 		return nil, err
@@ -1468,7 +1479,7 @@ func (s *Server) handleWaitForURL(ctx context.Context, args json.RawMessage) (an
 	if err != nil {
 		return nil, err
 	}
-	if err := c.WaitForURL(ctx, params.URL); err != nil {
+	if err := c.WaitForURLWithTimeout(ctx, params.URL, params.Timeout); err != nil {
 		return nil, err
 	}
 	return fmt.Sprintf("URL matched %s", params.URL), nil

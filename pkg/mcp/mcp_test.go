@@ -67,7 +67,7 @@ func TestHandleToolCall(t *testing.T) {
 		},
 	})
 
-	s.tools["bytes"] = func(context.Context, json.RawMessage) (any, error) { return []byte{0xde, 0xad}, nil }
+	s.tools["bytes"] = func(context.Context, json.RawMessage) (any, error) { return []byte{0xff, 0xd8, 0xff}, nil }
 	s.handleToolCall(context.Background(), "ok-bytes", map[string]any{"params": map[string]any{"name": "bytes"}})
 
 	s.tools["object"] = func(context.Context, json.RawMessage) (any, error) { return map[string]any{"ok": true}, nil }
@@ -85,10 +85,27 @@ func TestHandleToolCall(t *testing.T) {
 	assertContentText(t, responses[3], "Navigated to https://example.com")
 	content := responses[4]["result"].(map[string]any)["content"].([]any)[0].(map[string]any)
 	assert.Equal(t, "image", content["type"])
-	assert.Equal(t, "3q0=", content["data"])
+	assert.Equal(t, "/9j/", content["data"])
+	assert.Equal(t, "image/jpeg", content["mimeType"])
 	assertContentText(t, responses[5], "{\n  \"ok\": true\n}")
 	assert.True(t, responses[6]["result"].(map[string]any)["isError"].(bool))
 	assertContentText(t, responses[6], "Error: boom")
+}
+
+func TestWaitTimeoutAndDisconnect(t *testing.T) {
+	s := NewServer(nil, "test")
+	fake := &fakeMCPClient{}
+	s.client = fake
+	for _, handler := range []ToolHandler{s.handleWaitForURL, s.handleWaitForText, s.handleWaitForSelector} {
+		fake.timeout = 0
+		_, err := handler(context.Background(), json.RawMessage(`{"url":"test","text":"test","selector":"#test","timeout":125}`))
+		require.NoError(t, err)
+		require.Equal(t, 125, fake.timeout)
+	}
+	s.in = strings.NewReader("")
+	require.NoError(t, s.Run(context.Background()))
+	require.Equal(t, "disconnect", fake.calls[len(fake.calls)-1])
+	require.Nil(t, s.client)
 }
 
 func TestToolArguments(t *testing.T) {

@@ -670,32 +670,44 @@ func (c *Client) WaitMS(ctx context.Context, ms int) error {
 
 // WaitForSelector waits for an element to appear.
 func (c *Client) WaitForSelector(ctx context.Context, selector string) error {
+	return c.WaitForSelectorWithTimeout(ctx, selector, 0)
+}
+
+func (c *Client) WaitForSelectorWithTimeout(ctx context.Context, selector string, timeout int) error {
 	if c.daemon {
-		return c.daemonExec(ctx, "wait_for_selector", map[string]any{"selector": selector})
+		return c.daemonExec(ctx, "wait_for_selector", map[string]any{"selector": selector, "timeout": timeout})
 	}
 	unlock := c.lockCommand()
 	defer unlock()
-	return c.browser.WaitForSelector(ctx, selector, 0)
+	return c.browser.WaitForSelector(ctx, selector, timeout)
 }
 
 // WaitForText waits for text to appear.
 func (c *Client) WaitForText(ctx context.Context, text string) error {
+	return c.WaitForTextWithTimeout(ctx, text, 0)
+}
+
+func (c *Client) WaitForTextWithTimeout(ctx context.Context, text string, timeout int) error {
 	if c.daemon {
-		return c.daemonExec(ctx, "wait_for_text", map[string]any{"text": text})
+		return c.daemonExec(ctx, "wait_for_text", map[string]any{"text": text, "timeout": timeout})
 	}
 	unlock := c.lockCommand()
 	defer unlock()
-	return c.browser.WaitForText(ctx, text, 0)
+	return c.browser.WaitForText(ctx, text, timeout)
 }
 
 // WaitForURL waits for the URL to match.
 func (c *Client) WaitForURL(ctx context.Context, urlPattern string) error {
+	return c.WaitForURLWithTimeout(ctx, urlPattern, 0)
+}
+
+func (c *Client) WaitForURLWithTimeout(ctx context.Context, urlPattern string, timeout int) error {
 	if c.daemon {
-		return c.daemonExec(ctx, "wait_for_url", map[string]any{"url": urlPattern})
+		return c.daemonExec(ctx, "wait_for_url", map[string]any{"url": urlPattern, "timeout": timeout})
 	}
 	unlock := c.lockCommand()
 	defer unlock()
-	return c.browser.WaitForURL(ctx, urlPattern, 0)
+	return c.browser.WaitForURL(ctx, urlPattern, timeout)
 }
 
 // SetViewport sets the viewport size.
@@ -933,6 +945,9 @@ func (c *Client) daemonSend(ctx context.Context, conn net.Conn, action string, e
 	}
 
 	readDeadline := time.Now().Add(daemonRequestTimeout)
+	if timeout, ok := extra["timeout"].(int); ok && timeout > 0 {
+		readDeadline = readDeadline.Add(time.Duration(timeout) * time.Millisecond)
+	}
 	if deadline, ok := ctx.Deadline(); ok && deadline.Before(readDeadline) {
 		readDeadline = deadline
 	}
