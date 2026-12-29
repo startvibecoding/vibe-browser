@@ -323,12 +323,6 @@ func (b *Browser) navigateLocked(ctx context.Context, url string, opts *protocol
 	b.clearSnapshotRefs()
 	client := b.getClient()
 
-	// Enable Page domain first
-	_, err := client.Send(ctx, "Page.enable", nil)
-	if err != nil {
-		return fmt.Errorf("navigate: enable Page: %w", err)
-	}
-
 	var eventName string
 	if opts != nil {
 		switch opts.WaitUntil {
@@ -340,14 +334,19 @@ func (b *Browser) navigateLocked(ctx context.Context, url string, opts *protocol
 			eventName = "networkIdle"
 		}
 	}
-	if eventName != "" {
-		timeout := opts.Timeout
-		if timeout == 0 {
-			timeout = 30000
-		}
+	if opts != nil && (opts.Timeout > 0 || eventName != "") {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, time.Duration(timeout)*time.Millisecond)
+		ctx, cancel = waitContext(ctx, opts.Timeout)
 		defer cancel()
+	}
+
+	// Enable Page domain first
+	_, err := client.Send(ctx, "Page.enable", nil)
+	if err != nil {
+		return fmt.Errorf("navigate: enable Page: %w", err)
+	}
+
+	if eventName != "" {
 		events := client.Events()
 		for range len(events) {
 			select {
@@ -1710,102 +1709,62 @@ func (b *Browser) WaitMS(ctx context.Context, ms int) error {
 	}
 }
 
+func waitContext(ctx context.Context, timeout int) (context.Context, context.CancelFunc) {
+	if timeout == 0 {
+		timeout = protocol.DefaultWaitTimeoutMS
+	}
+	return context.WithTimeout(ctx, time.Duration(timeout)*time.Millisecond)
+}
+
+func pollUntil(ctx context.Context, timeout int, timeoutErr error, matches func(context.Context) bool) error {
+	waitCtx, cancel := waitContext(ctx, timeout)
+	defer cancel()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-waitCtx.Done():
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return timeoutErr
+		case <-ticker.C:
+			if matches(waitCtx) && waitCtx.Err() == nil {
+				return nil
+			}
+		}
+	}
+}
+
 // WaitForSelector waits for an element matching the selector to appear.
 func (b *Browser) WaitForSelector(ctx context.Context, selector string, timeout int) error {
-	if timeout == 0 {
-		timeout = 30000
-	}
 	target, err := parseElementTarget(selector)
 	if err != nil {
 		return err
 	}
-
-	deadline := time.After(time.Duration(timeout) * time.Millisecond)
-	ticker := time.NewTicker(100 * time.Millisecond)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-deadline:
-			return fmt.Errorf("waitForSelector: timeout waiting for %s", selector)
-		case <-ticker.C:
-			if b.targetExists(ctx, target) {
-				return nil
-			}
-		}
-	}
+	timeoutErr := fmt.Errorf("waitForSelector: timeout waiting for %s", selector)
+	return pollUntil(ctx, timeout, timeoutErr, func(ctx context.Context) bool {
+		return b.targetExists(ctx, target)
+	})
 }
 
 // WaitForText waits for text to appear on the page.
 func (b *Browser) WaitForText(ctx context.Context, text string, timeout int) error {
-	if timeout == 0 {
-		timeout = 30000
-	}
-
-	deadline := time.After(time.Duration(timeout) * time.Millisecond)
-	ticker := time.NewTicker(100 * time.Millisecond)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-deadline:
-			return fmt.Errorf("waitForText: timeout waiting for %q", text)
-		case <-ticker.C:
-			client := b.getClient()
-			msg, err := client.Send(ctx, "Runtime.evaluate", map[string]any{
-				"expression":    "document.body.innerText",
-				"returnByValue": true,
-			})
-			if err != nil {
-				continue
-			}
-
-			var result struct {
-				Result struct {
-					Value string `json:"value"`
-				} `json:"result"`
-			}
-			if err := json.Unmarshal(msg.Result, &result); err != nil {
-				continue
-			}
-
-			if strings.Contains(result.Result.Value, text) {
-				return nil
-			}
-		}
-	}
+	timeoutErr := fmt.Errorf("waitForText: timeout waiting for %q", text)
+	return pollUntil(ctx, timeout, timeoutErr, func(ctx context.Context) bool {
+		result, err := b.eval(ctx, "document.body.innerText")
+		return err == nil && strings.Contains(resultString(result), text)
+	})
 }
 
 // WaitForURL waits for the page URL to match.
 func (b *Browser) WaitForURL(ctx context.Context, urlPattern string, timeout int) error {
-	if timeout == 0 {
-		timeout = 30000
-	}
-
-	deadline := time.After(time.Duration(timeout) * time.Millisecond)
-	ticker := time.NewTicker(100 * time.Millisecond)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-deadline:
-			return fmt.Errorf("waitForURL: timeout waiting for %s", urlPattern)
-		case <-ticker.C:
-			currentURL, err := b.GetURL(ctx)
-			if err != nil {
-				continue
-			}
-			if strings.Contains(currentURL, urlPattern) {
-				return nil
-			}
-		}
-	}
+	timeoutErr := fmt.Errorf("waitForURL: timeout waiting for %s", urlPattern)
+	return pollUntil(ctx, timeout, timeoutErr, func(ctx context.Context) bool {
+		currentURL, err := b.GetURL(ctx)
+		return err == nil && strings.Contains(currentURL, urlPattern)
+	})
 }
 
 // NewTab opens a new browser tab.

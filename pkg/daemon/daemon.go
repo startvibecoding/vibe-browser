@@ -819,7 +819,7 @@ func (s *Server) executeCommand(ctx context.Context, action string, req map[stri
 		if selector == "" {
 			return protocol.Response{Success: false, Error: "missing selector"}
 		}
-		timeout := 30000
+		timeout := protocol.DefaultWaitTimeoutMS
 		if t, ok := req["timeout"].(float64); ok {
 			timeout = int(t)
 		}
@@ -833,7 +833,7 @@ func (s *Server) executeCommand(ctx context.Context, action string, req map[stri
 		if text == "" {
 			return protocol.Response{Success: false, Error: "missing text"}
 		}
-		timeout := 30000
+		timeout := protocol.DefaultWaitTimeoutMS
 		if t, ok := req["timeout"].(float64); ok {
 			timeout = int(t)
 		}
@@ -847,7 +847,7 @@ func (s *Server) executeCommand(ctx context.Context, action string, req map[stri
 		if urlPattern == "" {
 			return protocol.Response{Success: false, Error: "missing url"}
 		}
-		timeout := 30000
+		timeout := protocol.DefaultWaitTimeoutMS
 		if t, ok := req["timeout"].(float64); ok {
 			timeout = int(t)
 		}

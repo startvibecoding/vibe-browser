@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf8"
 
@@ -22,6 +23,7 @@ import (
 )
 
 type fakeCDP struct {
+	blockMethod      string
 	navigationEvents []cdp.Event
 	responses        map[string][]json.RawMessage
 	calls            []fakeCall
@@ -55,6 +57,10 @@ func (f *fakeCDP) Send(ctx context.Context, method string, params any) (*cdp.Mes
 		}
 	}
 	f.calls = append(f.calls, fakeCall{method: method, params: params})
+	if method == f.blockMethod {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	if f.sendErr != nil {
 		return nil, f.sendErr
 	}
@@ -865,6 +871,48 @@ func TestAXSubtree(t *testing.T) {
 	require.Len(t, subtree, 2)
 	assert.Equal(t, "a", subtree[0].NodeID)
 	assert.Equal(t, "child", subtree[1].NodeID)
+}
+
+func TestNavigateTimeoutCoversCDPCommands(t *testing.T) {
+	for _, tc := range []struct{ method, waitUntil string }{
+		{"Page.enable", "load"},
+		{"Page.navigate", ""},
+	} {
+		t.Run(tc.method, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFakeCDP()
+				f.blockMethod = tc.method
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				start := time.Now()
+				err := New(f, nil).Navigate(ctx, "about:blank", &protocol.NavigationOptions{WaitUntil: tc.waitUntil, Timeout: 50})
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+				assert.Equal(t, 50*time.Millisecond, time.Since(start))
+			})
+		})
+	}
+}
+
+func TestWaitTimeoutInterruptsBlockedEvaluation(t *testing.T) {
+	for name, wait := range map[string]func(*Browser, context.Context, string, int) error{
+		"selector": (*Browser).WaitForSelector,
+		"text":     (*Browser).WaitForText,
+		"url":      (*Browser).WaitForURL,
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFakeCDP()
+				f.blockMethod = "Runtime.evaluate"
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				start := time.Now()
+				err := wait(New(f, nil), ctx, "#ready", 150)
+				require.ErrorContains(t, err, "timeout waiting for")
+				require.Len(t, f.calls, 1)
+				assert.Equal(t, 150*time.Millisecond, time.Since(start))
+			})
+		})
+	}
 }
 
 func TestWaitForSelectorTimeout(t *testing.T) {

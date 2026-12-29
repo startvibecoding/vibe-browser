@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/startvibecoding/vibe-browser/internal/chrome"
@@ -450,6 +451,26 @@ func TestDaemonSendMalformedAndTimeout(t *testing.T) {
 	defer cancel()
 	_, err = c.daemonSend(ctx, clientConn2, "slow", nil)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
+}
+
+func TestDaemonWaitAllowsTimeForTimeoutResponse(t *testing.T) {
+	for _, action := range []string{"wait_for_selector", "wait_for_text", "wait_for_url"} {
+		t.Run(action, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				clientConn, serverConn := net.Pipe()
+				defer clientConn.Close()
+				defer serverConn.Close()
+				go func() {
+					_, _ = bufio.NewReader(serverConn).ReadBytes('\n')
+					time.Sleep(protocol.DefaultWaitTimeoutMS*time.Millisecond + time.Millisecond)
+					_ = json.NewEncoder(serverConn).Encode(protocol.Response{Error: "wait timed out"})
+				}()
+				resp, err := (&Client{}).daemonSend(t.Context(), clientConn, action, map[string]any{"timeout": 0})
+				require.NoError(t, err)
+				assert.Equal(t, "wait timed out", resp.Error)
+			})
+		})
+	}
 }
 
 func TestDaemonSendUsesDefaultTimeout(t *testing.T) {

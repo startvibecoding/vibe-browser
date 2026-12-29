@@ -945,7 +945,14 @@ func (c *Client) daemonSend(ctx context.Context, conn net.Conn, action string, e
 	}
 
 	readDeadline := time.Now().Add(daemonRequestTimeout)
-	if timeout, ok := extra["timeout"].(int); ok && timeout > 0 {
+	timeout, _ := extra["timeout"].(int)
+	if timeout == 0 {
+		switch action {
+		case "wait_for_selector", "wait_for_text", "wait_for_url":
+			timeout = protocol.DefaultWaitTimeoutMS
+		}
+	}
+	if timeout > 0 {
 		readDeadline = readDeadline.Add(time.Duration(timeout) * time.Millisecond)
 	}
 	if deadline, ok := ctx.Deadline(); ok && deadline.Before(readDeadline) {

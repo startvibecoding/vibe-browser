@@ -26,6 +26,9 @@ type Response struct {
 	Warning string          `json:"warning,omitempty"`
 }
 
+// DefaultWaitTimeoutMS applies when a browser wait omits its timeout.
+const DefaultWaitTimeoutMS = 30000
+
 // NavigationOptions configure page navigation.
 type NavigationOptions struct {
 	WaitUntil string `json:"waitUntil,omitempty"` // load, domcontentloaded, networkidle
